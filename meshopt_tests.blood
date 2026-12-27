@@ -1,0 +1,401 @@
+namespace meshopt
+
+fn build_expected_v18() -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    for i in 0..18u32 {
+        let v = (i * 0x010203u32 + 0x10u32) & 0xffffffffu32
+        w.push_u32_le(v)
+    }
+    w.into_vec()
+}
+
+fn expect_err_kind(res_kind: Error.Kind, expected: Error.Kind) {
+    assert res_kind == expected
+}
+
+test "parse_mode and parse_filter" {
+    assert parse_mode("ATTRIBUTES")? == .Attributes
+    assert parse_mode("TRIANGLES")? == .Triangles
+    assert parse_mode("INDICES")? == .Indices
+    assert parse_filter("NONE")? == .None
+    assert parse_filter("OCTAHEDRAL")? == .Octahedral
+    assert parse_filter("QUATERNION")? == .Quaternion
+    assert parse_filter("EXPONENTIAL")? == .Exponential
+    assert parse_filter("COLOR")? == .Color
+
+    let bad_m = try {
+        let _ = parse_mode("BAD")?
+        false
+    } catch {
+        Error { kind, .. } => {
+            expect_err_kind(kind, .InvalidArgument)
+            true
+        },
+    }
+    assert bad_m
+
+    let bad_f = try {
+        let _ = parse_filter("BAD")?
+        false
+    } catch {
+        Error { kind, .. } => {
+            expect_err_kind(kind, .InvalidArgument)
+            true
+        },
+    }
+    assert bad_f
+}
+
+test "version checks and header rejection" {
+    let empty: [u8; 0] = []
+    let v_empty = try {
+        let _ = decode_vertex_version(empty)?
+        false
+    } catch {
+        Error { kind, .. } => kind == .Truncated,
+    }
+    assert v_empty
+
+    assert decode_vertex_version([0xa0u8])? == 0u8
+    assert decode_vertex_version([0xa1u8])? == 1u8
+    assert decode_index_version([0xe0u8])? == 0u8
+    assert decode_index_version([0xe1u8])? == 1u8
+    assert decode_index_version([0xd0u8])? == 0u8
+    assert decode_index_version([0xd1u8])? == 1u8
+
+    let bad_v = try {
+        let _ = decode_vertex_version([0xa2u8])?
+        false
+    } catch {
+        Error { kind, .. } => kind == .UnsupportedVersion,
+    }
+    assert bad_v
+
+    let bad_h = try {
+        let _ = decode_index_version([0xa1u8])?
+        false
+    } catch {
+        Error { kind, .. } => kind == .InvalidHeader,
+    }
+    assert bad_h
+}
+
+test "decode vertex buffer v0 and v1 match reference vectors" {
+    let v0_enc: [u8; 73] = [160u8, 6u8, 6u8, 102u8, 102u8, 102u8, 102u8, 102u8, 102u8, 102u8, 240u8, 0u8, 0u8, 0u8, 6u8, 6u8, 6u8, 4u8, 68u8, 68u8, 68u8, 68u8, 68u8, 68u8, 68u8, 240u8, 0u8, 0u8, 0u8, 4u8, 4u8, 5u8, 42u8, 170u8, 170u8, 170u8, 160u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 16u8, 0u8, 0u8, 0u8]
+    let v1_enc: [u8; 61] = [161u8, 149u8, 2u8, 6u8, 102u8, 102u8, 102u8, 102u8, 102u8, 102u8, 102u8, 3u8, 0u8, 6u8, 6u8, 2u8, 4u8, 68u8, 68u8, 68u8, 68u8, 68u8, 68u8, 68u8, 3u8, 0u8, 4u8, 4u8, 5u8, 42u8, 170u8, 170u8, 170u8, 160u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 16u8, 0u8, 0u8, 0u8, 0u8]
+    let expected = build_expected_v18()
+
+    let out0 = decode_vertex_buffer(v0_enc, 18, 4)?
+    let out1 = decode_vertex_buffer(v1_enc, 18, 4)?
+    assert out0.view_of() == expected.view_of()
+    assert out1.view_of() == expected.view_of()
+
+    // count = 0 with exact tail padding
+    let empty_v1 = std.bytes.Bytes.zeroed(25).into_vec()
+    empty_v1[0] = 0xa1u8
+    let z = decode_vertex_buffer(empty_v1.view_of(), 0, 4)?
+    assert z.len() == 0
+}
+
+test "decode triangles v0 and v1 and index sequence v1 match reference vectors" {
+    let t0_enc: [u8; 25] = [224u8, 240u8, 16u8, 0u8, 16u8, 255u8, 240u8, 84u8, 0u8, 0u8, 118u8, 135u8, 86u8, 103u8, 120u8, 169u8, 134u8, 101u8, 137u8, 104u8, 152u8, 1u8, 105u8, 0u8, 0u8]
+    let t1_enc: [u8; 28] = [225u8, 240u8, 16u8, 0u8, 16u8, 254u8, 255u8, 0u8, 255u8, 12u8, 2u8, 2u8, 0u8, 118u8, 135u8, 86u8, 103u8, 120u8, 169u8, 134u8, 101u8, 137u8, 104u8, 152u8, 1u8, 105u8, 0u8, 0u8]
+    let t_exp: [u8; 36] = [0u8, 0u8, 1u8, 0u8, 2u8, 0u8, 2u8, 0u8, 1u8, 0u8, 3u8, 0u8, 2u8, 0u8, 3u8, 0u8, 4u8, 0u8, 4u8, 0u8, 3u8, 0u8, 5u8, 0u8, 0u8, 0u8, 1u8, 0u8, 2u8, 0u8, 6u8, 0u8, 7u8, 0u8, 8u8, 0u8]
+
+    let dt0 = decode_index_buffer(t0_enc, 18, 2)?
+    let dt1 = decode_index_buffer(t1_enc, 18, 2)?
+    assert dt0.view_of() == t_exp
+    assert dt1.view_of() == t_exp
+
+    let s1_enc: [u8; 16] = [209u8, 0u8, 161u8, 31u8, 4u8, 5u8, 4u8, 5u8, 4u8, 5u8, 4u8, 5u8, 0u8, 0u8, 0u8, 0u8]
+    let s1_exp: [u8; 40] = [0u8, 0u8, 0u8, 0u8, 232u8, 3u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 233u8, 3u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 234u8, 3u8, 0u8, 0u8, 3u8, 0u8, 0u8, 0u8, 235u8, 3u8, 0u8, 0u8, 4u8, 0u8, 0u8, 0u8, 236u8, 3u8, 0u8, 0u8]
+    let ds1 = decode_buffer(s1_enc, 10, 4, .Indices, .None)?
+    assert ds1.view_of() == s1_exp
+}
+
+test "filters decode valid inputs and reject invalid divisors or exponents" {
+    // Octahedral 8-bit: (0, 0, 127, 1) -> (0, 0, 127, 1) (tangent w preserved)
+    let oct = std.bytes.Bytes.from_vec([0u8, 0u8, 127u8, 1u8].to_vec())
+    decode_filter_oct(mut oct.slice_mut(0, 4), 1, 4)?
+    assert oct.view_of() == [0u8, 0u8, 127u8, 1u8]
+
+    // Octahedral equator (z == 0): (127, 0, 127, 255) -> (127, 0, 0, 255)
+    let oct_eq = std.bytes.Bytes.from_vec([127u8, 0u8, 127u8, 255u8].to_vec())
+    decode_filter_oct(mut oct_eq.slice_mut(0, 4), 1, 4)?
+    assert oct_eq.view_of() == [127u8, 0u8, 0u8, 255u8]
+
+    // Octahedral negative hemisphere (z < 0 fold branch): (100, 100, 127, 1)
+    let oct_neg = std.bytes.Bytes.from_vec([100u8, 100u8, 127u8, 1u8].to_vec())
+    decode_filter_oct(mut oct_neg.slice_mut(0, 4), 1, 4)?
+    assert oct_neg.view_of()[2] >= 128u8 // negative i8 z component
+    assert oct_neg.view_of()[3] == 1u8
+
+    // Octahedral 16-bit (stride = 8): (0, 0, 32767, -1) -> (0, 0, 32767, -1)
+    let oct16 = std.bytes.Bytes.from_vec([0u8, 0u8, 0u8, 0u8, 0xffu8, 0x7fu8, 0xffu8, 0xffu8].to_vec())
+    decode_filter_oct(mut oct16.slice_mut(0, 8), 1, 8)?
+    assert oct16.view_of() == [0u8, 0u8, 0u8, 0u8, 0xffu8, 0x7fu8, 0xffu8, 0xffu8]
+
+    // Octahedral invalid z == 0
+    let oct_bad = std.bytes.Bytes.from_vec([0u8, 0u8, 0u8, 0u8].to_vec())
+    let oct_err = try {
+        decode_filter_oct(mut oct_bad.slice_mut(0, 4), 1, 4)?
+        false
+    } catch {
+        Error { kind, .. } => kind == .InvalidData,
+    }
+    assert oct_err
+
+    // Quaternion identity with maxcomp=3: (0, 0, 0, 0x7fff) -> (0, 0, 0, 32767)
+    let quat = std.bytes.Bytes.from_vec([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xffu8, 0x7fu8].to_vec())
+    decode_filter_quat(mut quat.slice_mut(0, 8), 1, 8)?
+    assert quat.view_of() == [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xffu8, 0x7fu8]
+
+    // Quaternion maxcomp=0: (0, 0, 0, 0x7ffc) -> (32767, 0, 0, 0)
+    let quat0 = std.bytes.Bytes.from_vec([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xfcu8, 0x7fu8].to_vec())
+    decode_filter_quat(mut quat0.slice_mut(0, 8), 1, 8)?
+    assert quat0.view_of() == [0xffu8, 0x7fu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+
+    // Quaternion invalid negative scale
+    let quat_bad = std.bytes.Bytes.from_vec([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x00u8, 0x80u8].to_vec())
+    let quat_err = try {
+        decode_filter_quat(mut quat_bad.slice_mut(0, 8), 1, 8)?
+        false
+    } catch {
+        Error { kind, .. } => kind == .InvalidData,
+    }
+    assert quat_err
+
+    // Exponential: e=0, m=1 -> 1.0f32; e=-1, m=-3 -> -1.5f32; e=-126, m=1 -> 2^-126; e=127, m=1 -> 2^127
+    let exp_ok = std.bytes.Bytes.from_vec([
+        1u8, 0u8, 0u8, 0u8,
+        0xfdu8, 0xffu8, 0xffu8, 0xffu8,
+        1u8, 0u8, 0u8, 0x82u8,
+        1u8, 0u8, 0u8, 0x7fu8,
+    ].to_vec())
+    decode_filter_exp(mut exp_ok.slice_mut(0, 16), 2, 8)?
+    assert std.bytes.load_u32_le(exp_ok.view_of(), 0) == std.f32.to_bits(1.0f32)
+    assert std.bytes.load_u32_le(exp_ok.view_of(), 4) == std.f32.to_bits(-1.5f32)
+    assert std.bytes.load_u32_le(exp_ok.view_of(), 8) == 0x00800000u32
+    assert std.bytes.load_u32_le(exp_ok.view_of(), 12) == 0x7f000000u32
+
+    // Exponential invalid e=-127 and e=-128
+    for bad_e in [0x81u8, 0x80u8] {
+        let exp_bad = std.bytes.Bytes.from_vec([1u8, 0u8, 0u8, bad_e].to_vec())
+        let exp_err = try {
+            decode_filter_exp(mut exp_bad.slice_mut(0, 4), 1, 4)?
+            false
+        } catch {
+            Error { kind, .. } => kind == .InvalidData,
+        }
+        assert exp_err
+    }
+
+    // Color 8-bit: neutral gray (y=128, co=0, cg=0, a=255) -> (128, 128, 128, 255)
+    let col = std.bytes.Bytes.from_vec([128u8, 0u8, 0u8, 255u8].to_vec())
+    decode_filter_color(mut col.slice_mut(0, 4), 1, 4)?
+    assert col.view_of() == [128u8, 128u8, 128u8, 255u8]
+
+    // Color 16-bit (stride = 8): neutral gray (y=32768, co=0, cg=0, a=65535)
+    let col16 = std.bytes.Bytes.from_vec([0u8, 0x80u8, 0u8, 0u8, 0u8, 0u8, 0xffu8, 0xffu8].to_vec())
+    decode_filter_color(mut col16.slice_mut(0, 8), 1, 8)?
+    assert col16.view_of() == [0u8, 0x80u8, 0u8, 0x80u8, 0u8, 0x80u8, 0xffu8, 0xffu8]
+
+    // Color invalid negative RGB clamps safely to 0 instead of wrapping (all 4 bytes checked)
+    let col_clamp = std.bytes.Bytes.from_vec([0u8, 0xffu8, 0xffu8, 0x02u8].to_vec())
+    decode_filter_color(mut col_clamp.slice_mut(0, 4), 1, 4)?
+    assert col_clamp.view_of() == [0u8, 0u8, 170u8, 0u8]
+
+    // Color invalid alpha == 0 or alpha == 1 (K < 2) fails cleanly
+    for bad_a in [0u8, 1u8] {
+        let col_bad = std.bytes.Bytes.from_vec([128u8, 0u8, 0u8, bad_a].to_vec())
+        let col_err = try {
+            decode_filter_color(mut col_bad.slice_mut(0, 4), 1, 4)?
+            false
+        } catch {
+            Error { kind, .. } => kind == .InvalidData,
+        }
+        assert col_err
+    }
+
+    // Filters accept count == 0
+    let empty_f = std.bytes.Bytes.zeroed(0)
+    decode_filter_oct(mut empty_f.slice_mut(0, 0), 0, 4)?
+    decode_filter_quat(mut empty_f.slice_mut(0, 0), 0, 8)?
+    decode_filter_exp(mut empty_f.slice_mut(0, 0), 0, 4)?
+    decode_filter_color(mut empty_f.slice_mut(0, 0), 0, 4)?
+}
+
+test "adversarial malformed inputs rejected cleanly" {
+    // 1. Overflow bomb
+    let ov = try {
+        let _ = decode_buffer([0xa1u8, 0u8], 1u64 << 62, 4, .Attributes, .None)?
+        false
+    } catch {
+        Error { kind, .. } => kind == .BufferOverflow,
+    }
+    assert ov
+
+    // 2. Output limit cap
+    let cap = try {
+        let _ = decode_vertex_buffer_with_limit([0xa1u8], 100, 4, 399)?
+        false
+    } catch {
+        Error { kind, .. } => kind == .BufferOverflow,
+    }
+    assert cap
+
+    // 3. Invalid channel mode 3 in v1 tail
+    let bad_ch = std.bytes.Bytes.zeroed(25).into_vec()
+    bad_ch[0] = 0xa1u8
+    bad_ch[24] = 0x03u8
+    let ch_err = try {
+        let _ = decode_vertex_buffer(bad_ch.view_of(), 0, 4)?
+        false
+    } catch {
+        Error { kind, .. } => kind == .InvalidData,
+    }
+    assert ch_err
+
+    // 4. Non-zero high bits on channel mode 0
+    let bad_rot = std.bytes.Bytes.zeroed(25).into_vec()
+    bad_rot[0] = 0xa1u8
+    bad_rot[24] = 0x10u8
+    let rot_err = try {
+        let _ = decode_vertex_buffer(bad_rot.view_of(), 0, 4)?
+        false
+    } catch {
+        Error { kind, .. } => kind == .InvalidData,
+    }
+    assert rot_err
+
+    // 5. Trailing unconsumed bytes in vertex stream
+    let trail = std.bytes.Bytes.zeroed(26).into_vec()
+    trail[0] = 0xa1u8
+    let tr_err = try {
+        let _ = decode_vertex_buffer(trail.view_of(), 0, 4)?
+        false
+    } catch {
+        Error { kind, .. } => kind == .TrailingData,
+    }
+    assert tr_err
+
+    // 6. Bad codeaux table (0xf nibble)
+    let bad_aux = std.bytes.Bytes.zeroed(18).into_vec()
+    bad_aux[0] = 0xe1u8
+    bad_aux[2] = 0xf0u8
+    let aux_err = try {
+        let _ = decode_index_buffer(bad_aux.view_of(), 0, 2)?
+        false
+    } catch {
+        Error { kind, .. } => kind == .InvalidData,
+    }
+    assert aux_err
+
+    // 7. Bad codeaux table (nonzero last byte)
+    let bad_aux2 = std.bytes.Bytes.zeroed(18).into_vec()
+    bad_aux2[0] = 0xe1u8
+    bad_aux2[17] = 1u8
+    let aux_err2 = try {
+        let _ = decode_index_buffer(bad_aux2.view_of(), 0, 2)?
+        false
+    } catch {
+        Error { kind, .. } => kind == .InvalidData,
+    }
+    assert aux_err2
+
+    // 8. 6-byte varint rejected in index sequence
+    let bad_var = [0xd1u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x00u8, 0u8, 0u8, 0u8, 0u8]
+    let var_err = try {
+        let _ = decode_index_sequence(bad_var, 1, 4)?
+        false
+    } catch {
+        Error { kind, .. } => kind == .InvalidData,
+    }
+    assert var_err
+
+    // 9. Bad mode/filter combo
+    let mf_err = try {
+        let _ = decode_buffer([0xe1u8], 0, 2, .Triangles, .Octahedral)?
+        false
+    } catch {
+        Error { kind, .. } => kind == .InvalidArgument,
+    }
+    assert mf_err
+
+    // 10. Mismatched dst length
+    let dst = std.bytes.Bytes.zeroed(8)
+    let dst_err = try {
+        decode_vertex_buffer_into([0xa1u8], 0, 4, mut dst.slice_mut(0, 8))?
+        false
+    } catch {
+        Error { kind, .. } => kind == .InvalidArgument,
+    }
+    assert dst_err
+
+    // 11. Uninitialized edge/vertex FIFO reads rejected cleanly
+    let bad_edge = std.bytes.Bytes.zeroed(18).into_vec()
+    bad_edge[0] = 0xe1u8
+    let be_err = try {
+        let _ = decode_index_buffer(bad_edge.view_of(), 3, 4)?
+        false
+    } catch {
+        Error { kind, .. } => kind == .InvalidData,
+    }
+    assert be_err
+
+    let bad_vert_fe = std.bytes.Bytes.zeroed(19).into_vec()
+    bad_vert_fe[0] = 0xe1u8
+    bad_vert_fe[1] = 0xfeu8
+    bad_vert_fe[2] = 0x10u8
+    let bv_err = try {
+        let _ = decode_index_buffer(bad_vert_fe.view_of(), 3, 4)?
+        false
+    } catch {
+        Error { kind, .. } => kind == .InvalidData,
+    }
+    assert bv_err
+
+    let bad_vert_aux = std.bytes.Bytes.zeroed(18).into_vec()
+    bad_vert_aux[0] = 0xe1u8
+    bad_vert_aux[1] = 0xf1u8
+    bad_vert_aux[3] = 0x10u8
+    let bva_err = try {
+        let _ = decode_index_buffer(bad_vert_aux.view_of(), 3, 4)?
+        false
+    } catch {
+        Error { kind, .. } => kind == .InvalidData,
+    }
+    assert bva_err
+
+    // 12. TRIANGLES count % 3 != 0 returns InvalidArgument even when max_output_bytes == 0
+    let c3_err = try {
+        let _ = decode_buffer_with_limit([0xe1u8], 1, 2, .Triangles, .None, 0)?
+        false
+    } catch {
+        Error { kind, .. } => kind == .InvalidArgument,
+    }
+    assert c3_err
+}
+
+test "sequence v0 wraparound, stride-4 triangles, and decode_buffer with filter" {
+    // v0 index sequence (0xd0), stride=2 with wraparound
+    let s0_enc: [u8; 13] = [208u8, 0u8, 253u8, 255u8, 15u8, 4u8, 3u8, 4u8, 6u8, 0u8, 0u8, 0u8, 0u8]
+    let s0_exp: [u8; 12] = [0u8, 0u8, 255u8, 255u8, 1u8, 0u8, 254u8, 255u8, 2u8, 0u8, 0u8, 0u8]
+    let ds0 = decode_index_sequence(s0_enc, 6, 2)?
+    assert ds0.view_of() == s0_exp
+
+    // v1 stride=4 triangles with indices > 65535
+    let t4_enc: [u8; 27] = [225u8, 255u8, 30u8, 14u8, 4u8, 255u8, 192u8, 154u8, 12u8, 2u8, 2u8, 0u8, 118u8, 135u8, 86u8, 103u8, 120u8, 169u8, 134u8, 101u8, 137u8, 104u8, 152u8, 1u8, 105u8, 0u8, 0u8]
+    let t4_exp: [u8; 48] = [160u8, 134u8, 1u8, 0u8, 161u8, 134u8, 1u8, 0u8, 162u8, 134u8, 1u8, 0u8, 162u8, 134u8, 1u8, 0u8, 161u8, 134u8, 1u8, 0u8, 163u8, 134u8, 1u8, 0u8, 162u8, 134u8, 1u8, 0u8, 163u8, 134u8, 1u8, 0u8, 164u8, 134u8, 1u8, 0u8, 162u8, 134u8, 1u8, 0u8, 164u8, 134u8, 1u8, 0u8, 160u8, 134u8, 1u8, 0u8]
+    let dt4 = decode_index_buffer(t4_enc, 12, 4)?
+    assert dt4.view_of() == t4_exp
+
+    // decode_buffer with .Attributes + .Exponential filter on 1 element = 1.0f32
+    // ctrl=[2,2,2,2] (0xaa) => all zero deltas from baseline [1,0,0,0], ch=[0]
+    let v_exp = std.bytes.Bytes.zeroed(26).into_vec()
+    v_exp[0] = 0xa1u8
+    v_exp[1] = 0xaau8
+    v_exp[21] = 1u8
+    let out_exp = decode_buffer(v_exp.view_of(), 1, 4, .Attributes, .Exponential)?
+    assert std.bytes.load_u32_le(out_exp.view_of(), 0) == std.f32.to_bits(1.0f32)
+}

@@ -1,0 +1,407 @@
+namespace meshopt
+
+const VERTEX_HEADER: u8 = 0xa0u8
+const MAX_VERTEX_VERSION: u8 = 1u8
+const VERTEX_BLOCK_SIZE_BYTES: u64 = 8192u64
+const VERTEX_BLOCK_MAX_SIZE: u64 = 256u64
+const BYTE_GROUP_SIZE: u64 = 16u64
+const TAIL_MIN_SIZE_V0: u64 = 32u64
+const TAIL_MIN_SIZE_V1: u64 = 24u64
+
+priv fn vertex_block_size(vertex_size: u64) -> u64 {
+    let aligned = (VERTEX_BLOCK_SIZE_BYTES / vertex_size) & ~15u64
+    if aligned < VERTEX_BLOCK_MAX_SIZE { aligned } else { VERTEX_BLOCK_MAX_SIZE }
+}
+
+pub fn decode_vertex_version(src: [u8]) -> u8 fails { Error } {
+    if src.len() < 1 {
+        fail Error.new(.Truncated, "vertex stream is empty", 0)
+    }
+    let header = src[0]
+    if (header & 0xf0u8) != VERTEX_HEADER {
+        fail Error.new(.InvalidHeader, "invalid vertex stream header byte", 0)
+    }
+    let version = header & 0x0fu8
+    if version > MAX_VERTEX_VERSION {
+        fail Error.new(.UnsupportedVersion, "unsupported vertex stream version", 0)
+    }
+    version
+}
+
+@overflow(wrap)
+priv fn unzigzag_u8(v: u8) -> u8 {
+    if (v & 1u8) != 0u8 { ~(v >> 1) } else { v >> 1 }
+}
+
+@overflow(wrap)
+priv fn unzigzag_u16(v: u16) -> u16 {
+    if (v & 1u16) != 0u16 { ~(v >> 1) } else { v >> 1 }
+}
+
+@overflow(wrap)
+priv fn rotate_left_u32(v: u32, r: u32) -> u32 {
+    let s = r & 31u32
+    if s == 0u32 { v } else { (v << s) | (v >> (32u32 - s)) }
+}
+
+@overflow(wrap)
+priv fn add_wrap_u8(a: u8, b: u8) -> u8 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn add_wrap_u16(a: u16, b: u16) -> u16 {
+    a + b
+}
+
+priv fn bit_count_for_mode(version: u8, ctrl: u8, mode: u8) -> u8 {
+    if version == 0u8 {
+        match mode {
+            0u8 => 0u8,
+            1u8 => 2u8,
+            2u8 => 4u8,
+            _ => 8u8,
+        }
+    } else if ctrl == 0u8 {
+        match mode {
+            0u8 => 0u8,
+            1u8 => 1u8,
+            2u8 => 2u8,
+            _ => 4u8,
+        }
+    } else {
+        match mode {
+            0u8 => 1u8,
+            1u8 => 2u8,
+            2u8 => 4u8,
+            _ => 8u8,
+        }
+    }
+}
+
+priv fn decode_bytes_group(src: [u8], pos: u64, data_limit: u64, bits: u8, mut out: [u8], out_base: u64) -> u64 fails { Error } {
+    if bits == 0u8 {
+        for i in 0..BYTE_GROUP_SIZE {
+            out[out_base + i] = 0u8
+        }
+        return pos
+    }
+    if bits == 8u8 {
+        if data_limit - pos < BYTE_GROUP_SIZE {
+            fail Error.new(.Truncated, "truncated 8-bit vertex delta group", pos)
+        }
+        for i in 0..BYTE_GROUP_SIZE {
+            out[out_base + i] = src[pos + i]
+        }
+        return pos + BYTE_GROUP_SIZE
+    }
+    if bits == 1u8 {
+        if data_limit - pos < 2 {
+            fail Error.new(.Truncated, "truncated 1-bit vertex delta group", pos)
+        }
+        let var_pos = pos + 2
+        // 1-bit encoding packs LSB-first: element 0 in bit 0 of byte 0.
+        for bi in 0..2u64 {
+            let b = src[pos + bi]
+            for k in 0..8u64 {
+                let enc = (b >> k.to_u8()) & 1u8
+                if enc == 1u8 {
+                    if var_pos >= data_limit {
+                        fail Error.new(.Truncated, "truncated 1-bit vertex sentinel byte", var_pos)
+                    }
+                    out[out_base + bi * 8 + k] = src[var_pos]
+                    var_pos += 1
+                } else {
+                    out[out_base + bi * 8 + k] = 0u8
+                }
+            }
+        }
+        return var_pos
+    }
+    if bits == 2u8 {
+        if data_limit - pos < 4 {
+            fail Error.new(.Truncated, "truncated 2-bit vertex delta group", pos)
+        }
+        let var_pos = pos + 4
+        // 2-bit encoding packs MSB-first: element 0 in bits 6..7.
+        for bi in 0..4u64 {
+            let b = src[pos + bi]
+            for k in 0..4u64 {
+                let shift = ((3u64 - k) * 2u64).to_u8()
+                let enc = (b >> shift) & 3u8
+                if enc == 3u8 {
+                    if var_pos >= data_limit {
+                        fail Error.new(.Truncated, "truncated 2-bit vertex sentinel byte", var_pos)
+                    }
+                    out[out_base + bi * 4 + k] = src[var_pos]
+                    var_pos += 1
+                } else {
+                    out[out_base + bi * 4 + k] = enc
+                }
+            }
+        }
+        return var_pos
+    }
+    // bits == 4
+    if data_limit - pos < 8 {
+        fail Error.new(.Truncated, "truncated 4-bit vertex delta group", pos)
+    }
+    let var_pos = pos + 8
+    // 4-bit encoding packs MSB-first: element 0 in bits 4..7.
+    for bi in 0..8u64 {
+        let b = src[pos + bi]
+        let hi = (b >> 4) & 15u8
+        if hi == 15u8 {
+            if var_pos >= data_limit {
+                fail Error.new(.Truncated, "truncated 4-bit vertex sentinel byte", var_pos)
+            }
+            out[out_base + bi * 2] = src[var_pos]
+            var_pos += 1
+        } else {
+            out[out_base + bi * 2] = hi
+        }
+        let lo = b & 15u8
+        if lo == 15u8 {
+            if var_pos >= data_limit {
+                fail Error.new(.Truncated, "truncated 4-bit vertex sentinel byte", var_pos)
+            }
+            out[out_base + bi * 2 + 1] = src[var_pos]
+            var_pos += 1
+        } else {
+            out[out_base + bi * 2 + 1] = lo
+        }
+    }
+    var_pos
+}
+
+priv fn decode_bytes_plane(
+    src: [u8],
+    pos: u64,
+    data_limit: u64,
+    group_count: u64,
+    version: u8,
+    ctrl: u8,
+    mut out: [u8],
+    plane_base: u64,
+) -> u64 fails { Error } {
+    let header_size = (group_count + 3) / 4
+    if data_limit - pos < header_size {
+        fail Error.new(.Truncated, "truncated vertex byte-plane header", pos)
+    }
+    let header_pos = pos
+    let cur = pos + header_size
+    for g in 0..group_count {
+        let hb = src[header_pos + g / 4]
+        let mode = (hb >> ((g % 4) * 2).to_u8()) & 3u8
+        let bits = bit_count_for_mode(version, ctrl, mode)
+        cur = decode_bytes_group(src, cur, data_limit, bits, mut out, plane_base + g * BYTE_GROUP_SIZE)?
+    }
+    cur
+}
+
+priv fn decode_deltas_ch0(
+    planes: [u8],
+    plane_stride: u64,
+    block_count: u64,
+    vertex_size: u64,
+    last_vertex: [u8],
+    k: u64,
+    mut dst: [u8],
+    dst_base: u64,
+) {
+    for j in 0..4u64 {
+        let p = last_vertex[k + j]
+        let pbase = j * plane_stride
+        let voff = dst_base + k + j
+        for i in 0..block_count {
+            let v = add_wrap_u8(unzigzag_u8(planes[pbase + i]), p)
+            dst[voff] = v
+            p = v
+            voff += vertex_size
+        }
+    }
+}
+
+priv fn decode_deltas_ch1(
+    planes: [u8],
+    plane_stride: u64,
+    block_count: u64,
+    vertex_size: u64,
+    last_vertex: [u8],
+    k: u64,
+    mut dst: [u8],
+    dst_base: u64,
+) {
+    for pair in 0..2u64 {
+        let j = pair * 2
+        let p = (last_vertex[k + j].to_u16()) | (last_vertex[k + j + 1].to_u16() << 8)
+        let pb0 = j * plane_stride
+        let pb1 = (j + 1) * plane_stride
+        let voff = dst_base + k + j
+        for i in 0..block_count {
+            let enc = (planes[pb0 + i].to_u16()) | (planes[pb1 + i].to_u16() << 8)
+            let v = add_wrap_u16(unzigzag_u16(enc), p)
+            dst[voff] = (v & 0xffu16).to_u8()
+            dst[voff + 1] = (v >> 8).to_u8()
+            p = v
+            voff += vertex_size
+        }
+    }
+}
+
+priv fn decode_deltas_ch2(
+    planes: [u8],
+    plane_stride: u64,
+    block_count: u64,
+    vertex_size: u64,
+    last_vertex: [u8],
+    k: u64,
+    rot: u32,
+    mut dst: [u8],
+    dst_base: u64,
+) {
+    let p = std.bytes.load_u32_le(last_vertex, k)
+    let pb0 = 0u64
+    let pb1 = plane_stride
+    let pb2 = 2u64 * plane_stride
+    let pb3 = 3u64 * plane_stride
+    let voff = dst_base + k
+    for i in 0..block_count {
+        let enc = (planes[pb0 + i].to_u32())
+            | (planes[pb1 + i].to_u32() << 8)
+            | (planes[pb2 + i].to_u32() << 16)
+            | (planes[pb3 + i].to_u32() << 24)
+        let v = rotate_left_u32(enc, rot) ^ p
+        dst[voff] = (v & 0xffu32).to_u8()
+        dst[voff + 1] = ((v >> 8) & 0xffu32).to_u8()
+        dst[voff + 2] = ((v >> 16) & 0xffu32).to_u8()
+        dst[voff + 3] = ((v >> 24) & 0xffu32).to_u8()
+        p = v
+        voff += vertex_size
+    }
+}
+
+pub fn decode_vertex_buffer(src: [u8], count: u64, stride: u64) -> Vec<u8> fails { Error } {
+    decode_vertex_buffer_with_limit(src, count, stride, DEFAULT_MAX_OUTPUT_BYTES)?
+}
+
+pub fn decode_vertex_buffer_with_limit(src: [u8], count: u64, stride: u64, max_output_bytes: u64) -> Vec<u8> fails { Error } {
+    if stride < 4 || stride > 256 || stride % 4 != 0 {
+        fail Error.new(.InvalidArgument, "ATTRIBUTES byteStride must be a multiple of 4 in [4, 256]", 0)
+    }
+    let total = checked_output_len(count, stride)?
+    if total > max_output_bytes {
+        fail Error.new(.BufferOverflow, "output byte length exceeds configured limit", 0)
+    }
+    let out = std.bytes.Bytes.zeroed(total).into_vec()
+    decode_vertex_buffer_into(src, count, stride, mut out.view_of_mut())?
+    out
+}
+
+pub fn decode_vertex_buffer_into(src: [u8], count: u64, stride: u64, mut dst: [u8]) fails { Error } {
+    if stride < 4 || stride > 256 || stride % 4 != 0 {
+        fail Error.new(.InvalidArgument, "ATTRIBUTES byteStride must be a multiple of 4 in [4, 256]", 0)
+    }
+    let total = checked_output_len(count, stride)?
+    if dst.len() != total {
+        fail Error.new(.InvalidArgument, "destination slice length must equal count * stride", 0)
+    }
+
+    let version = decode_vertex_version(src)?
+    let channel_count = stride / 4
+    let tail_size = if version == 0u8 { stride } else { stride + channel_count }
+    let tail_min = if version == 0u8 { TAIL_MIN_SIZE_V0 } else { TAIL_MIN_SIZE_V1 }
+    let tail_size_pad = if tail_size < tail_min { tail_min } else { tail_size }
+
+    if src.len() - 1 < tail_size_pad {
+        fail Error.new(.Truncated, "vertex stream shorter than tail block", src.len())
+    }
+
+    let data_limit = src.len() - tail_size_pad
+    let tail_start = src.len() - tail_size
+    let channels_start = tail_start + stride
+
+    // Validate v1 channel modes up front (strict per spec: mode 0/1 require high nibble 0, mode >= 3 invalid).
+    if version == 1u8 {
+        for c in 0..channel_count {
+            let ch = src[channels_start + c]
+            let cm = ch & 0x0fu8
+            if cm >= 3u8 {
+                fail Error.new(.InvalidData, "invalid vertex channel mode", channels_start + c)
+            }
+            if cm < 2u8 && (ch >> 4) != 0u8 {
+                fail Error.new(.InvalidData, "non-zero rotation bits on non-XOR vertex channel mode", channels_start + c)
+            }
+        }
+    }
+
+    let last_vertex: [u8; 256] = [0u8; 256]
+    for i in 0..stride {
+        last_vertex[i] = src[tail_start + i]
+    }
+
+    let planes: [u8; 1024] = [0u8; 1024] // 4 byte planes * max 256 elements (aligned to 16)
+    let block_cap = vertex_block_size(stride)
+    let pos: u64 = 1
+    let vertex_offset: u64 = 0
+
+    while vertex_offset < count {
+        let rem = count - vertex_offset
+        let block_count = if rem < block_cap { rem } else { block_cap }
+        let group_count = (block_count + BYTE_GROUP_SIZE - 1) / BYTE_GROUP_SIZE
+        let plane_stride = group_count * BYTE_GROUP_SIZE
+
+        let ctrl_size = if version == 0u8 { 0u64 } else { channel_count }
+        if data_limit - pos < ctrl_size {
+            fail Error.new(.Truncated, "truncated vertex block control header", pos)
+        }
+        let ctrl_start = pos
+        pos += ctrl_size
+
+        let dst_base = vertex_offset * stride
+        for c in 0..channel_count {
+            let k = c * 4
+            let ctrl_byte = if version == 0u8 { 0u8 } else { src[ctrl_start + c] }
+            for j in 0..4u64 {
+                let ctrl = (ctrl_byte >> (j * 2).to_u8()) & 3u8
+                let pbase = j * plane_stride
+                if ctrl == 3u8 {
+                    if data_limit - pos < block_count {
+                        fail Error.new(.Truncated, "truncated literal vertex byte plane", pos)
+                    }
+                    for i in 0..block_count {
+                        planes[pbase + i] = src[pos + i]
+                    }
+                    pos += block_count
+                } else if ctrl == 2u8 {
+                    for i in 0..block_count {
+                        planes[pbase + i] = 0u8
+                    }
+                } else {
+                    pos = decode_bytes_plane(src, pos, data_limit, group_count, version, ctrl, mut planes, pbase)?
+                }
+            }
+
+            let ch = if version == 0u8 { 0u8 } else { src[channels_start + c] }
+            match ch & 3u8 {
+                0u8 => decode_deltas_ch0(planes, plane_stride, block_count, stride, last_vertex, k, mut dst, dst_base),
+                1u8 => decode_deltas_ch1(planes, plane_stride, block_count, stride, last_vertex, k, mut dst, dst_base),
+                2u8 => {
+                    let rot = (32u32 - (ch >> 4).to_u32()) & 31u32
+                    decode_deltas_ch2(planes, plane_stride, block_count, stride, last_vertex, k, rot, mut dst, dst_base)
+                },
+                _ => fail Error.new(.InvalidData, "invalid vertex channel mode", channels_start + c),
+            }
+        }
+
+        let last_off = dst_base + (block_count - 1) * stride
+        for i in 0..stride {
+            last_vertex[i] = dst[last_off + i]
+        }
+        vertex_offset += block_count
+    }
+
+    if pos != data_limit {
+        fail Error.new(.TrailingData, "unconsumed bytes in vertex stream before tail", pos)
+    }
+}

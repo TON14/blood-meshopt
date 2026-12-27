@@ -1,0 +1,162 @@
+namespace meshopt
+
+// Pure-Blood meshoptimizer bitstream decoder & post-decompression filters
+// (`KHR_meshopt_compression` / `EXT_meshopt_compression` v0 and v1).
+// Zero capabilities (caps: []), zero dependencies beyond std, zero FFI, zero unsafe.
+
+pub const DEFAULT_MAX_OUTPUT_BYTES: u64 = 536870912u64 // 512 MiB safety cap
+
+@derive(Copy, Eq)
+pub enum Mode {
+    Attributes,
+    Triangles,
+    Indices,
+}
+
+@derive(Copy, Eq)
+pub enum Filter {
+    None,
+    Octahedral,
+    Quaternion,
+    Exponential,
+    Color,
+}
+
+pub struct Error {
+    pub kind: Error.Kind
+    pub message: str
+    pub offset: u64
+}
+
+@derive(Copy, Eq)
+pub enum Error.Kind {
+    InvalidHeader,
+    UnsupportedVersion,
+    InvalidArgument,
+    Truncated,
+    TrailingData,
+    BufferOverflow,
+    InvalidData,
+}
+
+pub fn Error.new(kind: Error.Kind, message: str, offset: u64) -> Error {
+    Error { kind, message: message.clone(), offset }
+}
+
+pub fn parse_mode(s: str) -> Mode fails { Error } {
+    match s {
+        "ATTRIBUTES" => .Attributes,
+        "TRIANGLES" => .Triangles,
+        "INDICES" => .Indices,
+        _ => fail Error.new(.InvalidArgument, "unknown meshopt mode", 0),
+    }
+}
+
+pub fn parse_filter(s: str) -> Filter fails { Error } {
+    match s {
+        "NONE" => .None,
+        "OCTAHEDRAL" => .Octahedral,
+        "QUATERNION" => .Quaternion,
+        "EXPONENTIAL" => .Exponential,
+        "COLOR" => .Color,
+        _ => fail Error.new(.InvalidArgument, "unknown meshopt filter", 0),
+    }
+}
+
+priv fn checked_output_len(count: u64, stride: u64) -> u64 fails { Error } {
+    count.checked_mul(stride) catch {
+        _ => fail Error.new(.BufferOverflow, "output byte length overflows u64", 0),
+    }
+}
+
+priv fn check_filter_args(mode: Mode, filter: Filter, count: u64, stride: u64) fails { Error } {
+    match mode {
+        .Attributes => {
+            if stride < 4 || stride > 256 || stride % 4 != 0 {
+                fail Error.new(.InvalidArgument, "ATTRIBUTES byteStride must be a multiple of 4 in [4, 256]", 0)
+            }
+            match filter {
+                .None => {},
+                .Octahedral => {
+                    if stride != 4 && stride != 8 {
+                        fail Error.new(.InvalidArgument, "OCTAHEDRAL filter requires byteStride 4 or 8", 0)
+                    }
+                },
+                .Quaternion => {
+                    if stride != 8 {
+                        fail Error.new(.InvalidArgument, "QUATERNION filter requires byteStride 8", 0)
+                    }
+                },
+                .Exponential => {
+                    if stride % 4 != 0 {
+                        fail Error.new(.InvalidArgument, "EXPONENTIAL filter requires byteStride divisible by 4", 0)
+                    }
+                },
+                .Color => {
+                    if stride != 4 && stride != 8 {
+                        fail Error.new(.InvalidArgument, "COLOR filter requires byteStride 4 or 8", 0)
+                    }
+                },
+            }
+        },
+        .Triangles | .Indices => {
+            if stride != 2 && stride != 4 {
+                fail Error.new(.InvalidArgument, "TRIANGLES/INDICES byteStride must be 2 or 4", 0)
+            }
+            if mode == .Triangles && count % 3 != 0 {
+                fail Error.new(.InvalidArgument, "TRIANGLES count must be divisible by 3", 0)
+            }
+            match filter {
+                .None => {},
+                _ => fail Error.new(.InvalidArgument, "TRIANGLES/INDICES modes only allow filter NONE", 0),
+            }
+        },
+    }
+}
+
+pub fn decode_buffer(src: [u8], count: u64, stride: u64, mode: Mode, filter: Filter) -> Vec<u8> fails { Error } {
+    decode_buffer_with_limit(src, count, stride, mode, filter, DEFAULT_MAX_OUTPUT_BYTES)?
+}
+
+pub fn decode_buffer_with_limit(src: [u8], count: u64, stride: u64, mode: Mode, filter: Filter, max_output_bytes: u64) -> Vec<u8> fails { Error } {
+    check_filter_args(mode, filter, count, stride)?
+    let total = checked_output_len(count, stride)?
+    if total > max_output_bytes {
+        fail Error.new(.BufferOverflow, "output byte length exceeds configured limit", 0)
+    }
+    let out = match mode {
+        .Attributes => decode_vertex_buffer_with_limit(src, count, stride, max_output_bytes)?,
+        .Triangles => decode_index_buffer_with_limit(src, count, stride, max_output_bytes)?,
+        .Indices => decode_index_sequence_with_limit(src, count, stride, max_output_bytes)?,
+    }
+    match filter {
+        .None => {},
+        .Octahedral => decode_filter_oct(mut out.view_of_mut(), count, stride)?,
+        .Quaternion => decode_filter_quat(mut out.view_of_mut(), count, stride)?,
+        .Exponential => decode_filter_exp(mut out.view_of_mut(), count, stride)?,
+        .Color => decode_filter_color(mut out.view_of_mut(), count, stride)?,
+    }
+    out
+}
+
+// Decodes into caller-owned `dst` without allocating. If a post-decompression
+// filter fails, `dst` may contain the decoded unfiltered bytes.
+pub fn decode_buffer_into(src: [u8], count: u64, stride: u64, mode: Mode, filter: Filter, mut dst: [u8]) fails { Error } {
+    check_filter_args(mode, filter, count, stride)?
+    let total = checked_output_len(count, stride)?
+    if dst.len() != total {
+        fail Error.new(.InvalidArgument, "destination slice length must equal count * stride", 0)
+    }
+    match mode {
+        .Attributes => decode_vertex_buffer_into(src, count, stride, mut dst)?,
+        .Triangles => decode_index_buffer_into(src, count, stride, mut dst)?,
+        .Indices => decode_index_sequence_into(src, count, stride, mut dst)?,
+    }
+    match filter {
+        .None => {},
+        .Octahedral => decode_filter_oct(mut dst, count, stride)?,
+        .Quaternion => decode_filter_quat(mut dst, count, stride)?,
+        .Exponential => decode_filter_exp(mut dst, count, stride)?,
+        .Color => decode_filter_color(mut dst, count, stride)?,
+    }
+}
