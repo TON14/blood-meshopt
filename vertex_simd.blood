@@ -127,7 +127,6 @@ priv fn decode_bytes_group_simd(src: [u8], pos: u64, data_limit: u64, bits: u8, 
 }
 
 @inline(never)
-@overflow(wrap)
 priv fn decode_deltas_ch0_simd(
     planes: [u8],
     plane_stride: u64,
@@ -276,7 +275,6 @@ priv fn simd_prefix_sum_i16x8(u_bytes: simd<u8, 16>) -> simd<i16, 8> {
 }
 
 @inline(never)
-@overflow(wrap)
 priv fn decode_deltas_ch1_simd(
     planes: [u8],
     plane_stride: u64,
@@ -330,20 +328,11 @@ priv fn decode_deltas_ch1_simd(
         let rem0 = block_count - base
         let n0 = if rem0 < 8 { rem0 } else { 8 }
         let voff = dst_base + k + base * vertex_size
-        if n0 == 8 {
-            for i in 0..8u64 {
-                let w = std.bytes.load_u16_le(out_a, i * 2).to_u32()
-                    | (std.bytes.load_u16_le(out_b, i * 2).to_u32() << 16)
-                std.bytes.store_u32_le_slice(mut dst, voff, w)
-                voff += vertex_size
-            }
-        } else {
-            for i in 0..n0 {
-                let w = std.bytes.load_u16_le(out_a, i * 2).to_u32()
-                    | (std.bytes.load_u16_le(out_b, i * 2).to_u32() << 16)
-                std.bytes.store_u32_le_slice(mut dst, voff, w)
-                voff += vertex_size
-            }
+        for i in 0..n0 {
+            let w = std.bytes.load_u16_le(out_a, i * 2).to_u32()
+                | (std.bytes.load_u16_le(out_b, i * 2).to_u32() << 16)
+            std.bytes.store_u32_le_slice(mut dst, voff, w)
+            voff += vertex_size
         }
 
         if base + 8 < block_count {
@@ -359,20 +348,11 @@ priv fn decode_deltas_ch1_simd(
             std.simd.i16x8.store(r_b1, mut out_b, 0)
             let rem1 = block_count - (base + 8)
             let n1 = if rem1 < 8 { rem1 } else { 8 }
-            if n1 == 8 {
-                for i in 0..8u64 {
-                    let w = std.bytes.load_u16_le(out_a, i * 2).to_u32()
-                        | (std.bytes.load_u16_le(out_b, i * 2).to_u32() << 16)
-                    std.bytes.store_u32_le_slice(mut dst, voff, w)
-                    voff += vertex_size
-                }
-            } else {
-                for i in 0..n1 {
-                    let w = std.bytes.load_u16_le(out_a, i * 2).to_u32()
-                        | (std.bytes.load_u16_le(out_b, i * 2).to_u32() << 16)
-                    std.bytes.store_u32_le_slice(mut dst, voff, w)
-                    voff += vertex_size
-                }
+            for i in 0..n1 {
+                let w = std.bytes.load_u16_le(out_a, i * 2).to_u32()
+                    | (std.bytes.load_u16_le(out_b, i * 2).to_u32() << 16)
+                std.bytes.store_u32_le_slice(mut dst, voff, w)
+                voff += vertex_size
             }
         }
         base += 16
