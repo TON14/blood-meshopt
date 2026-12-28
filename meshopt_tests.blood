@@ -455,9 +455,9 @@ test "SIMD vertex decode matches scalar reference across all modes and strides" 
         assert !ok_s && !ok_v
     }
 
-    // 2. ch0 & ch1 prefix sums across block counts covering tails (1, 7, 8, 9, 15, 16, 17, 33, 64) and strides (4, 8, 20)
-    let planes: [u8; 256] = [0u8; 256]
-    for i in 0..256u64 {
+    // 2. ch0 & ch1 prefix sums across block counts covering u8x32/u8x16/i16x8 boundaries, non-zero k/dst_base, and sentinels
+    let planes: [u8; 1024] = [0u8; 1024]
+    for i in 0..1024u64 {
         planes[i] = ((i * 73 + 19) & 0xff).to_u8()
     }
     let last_v: [u8; 24] = [0u8; 24]
@@ -465,18 +465,25 @@ test "SIMD vertex decode matches scalar reference across all modes and strides" 
         last_v[i] = ((i * 41 + 7) & 0xff).to_u8()
     }
     for stride in [4u64, 8u64, 20u64] {
-        for bc in [1u64, 7u64, 8u64, 9u64, 15u64, 16u64, 17u64, 32u64, 33u64, 48u64, 64u64] {
+        let k = if stride >= 8 { stride - 4 } else { 0u64 }
+        for bc in [1u64, 7u64, 8u64, 9u64, 15u64, 16u64, 17u64, 31u64, 32u64, 33u64, 47u64, 48u64, 63u64, 64u64, 65u64, 128u64, 255u64, 256u64] {
             let ps = ((bc + 15) / 16) * 16
-            let dst_s = std.bytes.Bytes.zeroed(bc * stride).into_vec()
-            let dst_v = std.bytes.Bytes.zeroed(bc * stride).into_vec()
-            decode_deltas_ch0_scalar(planes, ps, bc, stride, last_v, 0, mut dst_s.view_of_mut(), 0)
-            decode_deltas_ch0_simd(planes, ps, bc, stride, last_v, 0, mut dst_v.view_of_mut(), 0)
+            let dst_base = 2 * stride
+            let total = (bc + 3) * stride
+            let dst_s = std.bytes.Bytes.zeroed(total).into_vec()
+            let dst_v = std.bytes.Bytes.zeroed(total).into_vec()
+            fill_sentinel(mut dst_s.view_of_mut())
+            fill_sentinel(mut dst_v.view_of_mut())
+            decode_deltas_ch0_scalar(planes, ps, bc, stride, last_v, k, mut dst_s.view_of_mut(), dst_base)
+            decode_deltas_ch0_simd(planes, ps, bc, stride, last_v, k, mut dst_v.view_of_mut(), dst_base)
             assert dst_v.view_of() == dst_s.view_of()
 
-            let d1_s = std.bytes.Bytes.zeroed(bc * stride).into_vec()
-            let d1_v = std.bytes.Bytes.zeroed(bc * stride).into_vec()
-            decode_deltas_ch1_scalar(planes, ps, bc, stride, last_v, 0, mut d1_s.view_of_mut(), 0)
-            decode_deltas_ch1_simd(planes, ps, bc, stride, last_v, 0, mut d1_v.view_of_mut(), 0)
+            let d1_s = std.bytes.Bytes.zeroed(total).into_vec()
+            let d1_v = std.bytes.Bytes.zeroed(total).into_vec()
+            fill_sentinel(mut d1_s.view_of_mut())
+            fill_sentinel(mut d1_v.view_of_mut())
+            decode_deltas_ch1_scalar(planes, ps, bc, stride, last_v, k, mut d1_s.view_of_mut(), dst_base)
+            decode_deltas_ch1_simd(planes, ps, bc, stride, last_v, k, mut d1_v.view_of_mut(), dst_base)
             assert d1_v.view_of() == d1_s.view_of()
         }
     }
@@ -555,31 +562,19 @@ test "zero-alloc @budget guarantees on decode_buffer_into and filters" {
     zero_alloc_filter_color(mut col.slice_mut(0, 4), 1, 4)?
 }
 
-test "property: SIMD unzigzag and prefix sum match scalar reference" {
-    verify.property(seed: 20261228, trials: 200) { mut t =>
-        let planes: [u8; 256] = [0u8; 256]
-        let bc = t.uint_span(1, 64)
-        let ps = ((bc + 15) / 16) * 16
-        for i in 0..(ps * 4) {
-            planes[i] = t.draw<u8>()
-        }
-        let last_v: [u8; 4] = [t.draw<u8>(), t.draw<u8>(), t.draw<u8>(), t.draw<u8>()]
-        let stride = match t.pick(3) {
-            0 => 4u64,
-            1 => 8u64,
-            _ => 20u64,
-        }
-        let s_out = std.bytes.Bytes.zeroed(bc * stride).into_vec()
-        let v_out = std.bytes.Bytes.zeroed(bc * stride).into_vec()
-        decode_deltas_ch0_scalar(planes, ps, bc, stride, last_v, 0, mut s_out.view_of_mut(), 0)
-        decode_deltas_ch0_simd(planes, ps, bc, stride, last_v, 0, mut v_out.view_of_mut(), 0)
-        let ch0_ok = s_out.view_of() == v_out.view_of()
-        let s1_out = std.bytes.Bytes.zeroed(bc * stride).into_vec()
-        let v1_out = std.bytes.Bytes.zeroed(bc * stride).into_vec()
-        decode_deltas_ch1_scalar(planes, ps, bc, stride, last_v, 0, mut s1_out.view_of_mut(), 0)
-        decode_deltas_ch1_simd(planes, ps, bc, stride, last_v, 0, mut v1_out.view_of_mut(), 0)
-        ch0_ok && (s1_out.view_of() == v1_out.view_of())
+priv fn fill_sentinel(mut buf: [u8]) {
+    for i in 0..buf.len() {
+        buf[i] = (((i * 17u64 + 0x5au64) % 255u64) + 1u64).to_u8()
     }
+}
+
+@derive(Copy)
+priv enum DeltaTarget {
+    Ch0Simd,
+    Ch1Simd,
+    Ch0DropCarry,
+    Ch0SwapTranspose,
+    Ch1DropHalfCarry,
 }
 
 priv fn decode_deltas_ch0_mutant_drop_carry(
@@ -592,47 +587,268 @@ priv fn decode_deltas_ch0_mutant_drop_carry(
     mut dst: [u8],
     dst_base: u64,
 ) {
-    decode_deltas_ch0_simd(planes, plane_stride, block_count, vertex_size, last_vertex, k, mut dst, dst_base)
-    if block_count > 32 {
-        // Deliberately drop cross-lane carry after the first u8x32 chunk.
-        let off = dst_base + k + 32 * vertex_size
-        dst[off] = dst[off] ^ 1u8
+    if block_count <= 32 {
+        decode_deltas_ch0_simd(planes, plane_stride, block_count, vertex_size, last_vertex, k, mut dst, dst_base)
+        return
+    }
+    decode_deltas_ch0_simd(planes, plane_stride, 32, vertex_size, last_vertex, k, mut dst, dst_base)
+    let rem = block_count - 32
+    let rem_ps = ((rem + 15) / 16) * 16
+    let tail_planes: [u8; 1024] = [0u8; 1024]
+    for j in 0..4u64 {
+        for i in 0..rem {
+            tail_planes[j * rem_ps + i] = planes[j * plane_stride + 32 + i]
+        }
+    }
+    // Deliberately reset predictor carry to zero across the u8x32 boundary.
+    let zero_lv: [u8; 20] = [0u8; 20]
+    decode_deltas_ch0_simd(tail_planes, rem_ps, rem, vertex_size, zero_lv, k, mut dst, dst_base + 32 * vertex_size)
+}
+
+priv fn decode_deltas_ch0_mutant_swap_transpose(
+    planes: [u8],
+    plane_stride: u64,
+    block_count: u64,
+    vertex_size: u64,
+    last_vertex: [u8],
+    k: u64,
+    mut dst: [u8],
+    dst_base: u64,
+) {
+    if block_count < 32 {
+        decode_deltas_ch0_simd(planes, plane_stride, block_count, vertex_size, last_vertex, k, mut dst, dst_base)
+        return
+    }
+    let p0 = last_vertex[k]
+    let p1 = last_vertex[k + 1]
+    let p2 = last_vertex[k + 2]
+    let p3 = last_vertex[k + 3]
+    let tmp0: [u8; 32] = SIMD_ZERO_U8_32
+    let tmp1: [u8; 32] = SIMD_ZERO_U8_32
+    let tmp2: [u8; 32] = SIMD_ZERO_U8_32
+    let tmp3: [u8; 32] = SIMD_ZERO_U8_32
+    let m0 = std.simd.u8x16.from_array(SIMD_2B_0_IDX)
+    // Deliberately swap byte lanes 1 and 2 in the u8x32 transpose step.
+    let m1 = std.simd.u8x16.from_array(SIMD_2B_2_IDX)
+    let m2 = std.simd.u8x16.from_array(SIMD_2B_1_IDX)
+    let m3 = std.simd.u8x16.from_array(SIMD_2B_3_IDX)
+    let z16 = std.simd.u8x16.splat(0u8)
+    let tbuf: [u8; 16] = SIMD_ZERO_U8
+
+    let base: u64 = 0
+    while base + 32 <= block_count {
+        let r0 = std.simd.u8x32.wrapping_add(
+            simd_prefix_sum_u8x32(simd_unzigzag_u8x32(std.simd.u8x32.load(planes, base))),
+            std.simd.u8x32.splat(p0),
+        )
+        let r1 = std.simd.u8x32.wrapping_add(
+            simd_prefix_sum_u8x32(simd_unzigzag_u8x32(std.simd.u8x32.load(planes, plane_stride + base))),
+            std.simd.u8x32.splat(p1),
+        )
+        let r2 = std.simd.u8x32.wrapping_add(
+            simd_prefix_sum_u8x32(simd_unzigzag_u8x32(std.simd.u8x32.load(planes, 2 * plane_stride + base))),
+            std.simd.u8x32.splat(p2),
+        )
+        let r3 = std.simd.u8x32.wrapping_add(
+            simd_prefix_sum_u8x32(simd_unzigzag_u8x32(std.simd.u8x32.load(planes, 3 * plane_stride + base))),
+            std.simd.u8x32.splat(p3),
+        )
+        p0 = std.simd.u8x32.lane(r0, 31)
+        p1 = std.simd.u8x32.lane(r1, 31)
+        p2 = std.simd.u8x32.lane(r2, 31)
+        p3 = std.simd.u8x32.lane(r3, 31)
+        std.simd.u8x32.store(r0, mut tmp0, 0)
+        std.simd.u8x32.store(r1, mut tmp1, 0)
+        std.simd.u8x32.store(r2, mut tmp2, 0)
+        std.simd.u8x32.store(r3, mut tmp3, 0)
+        let voff = dst_base + k + base * vertex_size
+        for half in 0..2u64 {
+            let h_off = half * 16
+            let a0 = std.simd.u8x16.load(tmp0, h_off)
+            let a1 = std.simd.u8x16.load(tmp1, h_off)
+            let a2 = std.simd.u8x16.load(tmp2, h_off)
+            let a3 = std.simd.u8x16.load(tmp3, h_off)
+            for q in 0..4u64 {
+                let wvec = std.simd.u8x16.swizzle(a0, m0)
+                    | std.simd.u8x16.swizzle(a1, m1)
+                    | std.simd.u8x16.swizzle(a2, m2)
+                    | std.simd.u8x16.swizzle(a3, m3)
+                std.simd.u8x16.store(wvec, mut tbuf, 0)
+                std.bytes.store_u32_le_slice(mut dst, voff, std.bytes.load_u32_le(tbuf, 0))
+                std.bytes.store_u32_le_slice(mut dst, voff + vertex_size, std.bytes.load_u32_le(tbuf, 4))
+                std.bytes.store_u32_le_slice(mut dst, voff + 2 * vertex_size, std.bytes.load_u32_le(tbuf, 8))
+                std.bytes.store_u32_le_slice(mut dst, voff + 3 * vertex_size, std.bytes.load_u32_le(tbuf, 12))
+                voff += 4 * vertex_size
+                if q < 3 {
+                    a0 = std.simd.u8x16.alignr(a0, z16, 4)
+                    a1 = std.simd.u8x16.alignr(a1, z16, 4)
+                    a2 = std.simd.u8x16.alignr(a2, z16, 4)
+                    a3 = std.simd.u8x16.alignr(a3, z16, 4)
+                }
+            }
+        }
+        base += 32
+    }
+    if base < block_count {
+        let lv: [u8; 20] = [0u8; 20]
+        lv[k] = p0
+        lv[k + 1] = p1
+        lv[k + 2] = p2
+        lv[k + 3] = p3
+        let rem = block_count - base
+        let rem_ps = ((rem + 15) / 16) * 16
+        let tail_planes: [u8; 1024] = [0u8; 1024]
+        for j in 0..4u64 {
+            for i in 0..rem {
+                tail_planes[j * rem_ps + i] = planes[j * plane_stride + base + i]
+            }
+        }
+        decode_deltas_ch0_simd(tail_planes, rem_ps, rem, vertex_size, lv, k, mut dst, dst_base + base * vertex_size)
+    }
+}
+
+priv fn decode_deltas_ch1_mutant_drop_half_carry(
+    planes: [u8],
+    plane_stride: u64,
+    block_count: u64,
+    vertex_size: u64,
+    last_vertex: [u8],
+    k: u64,
+    mut dst: [u8],
+    dst_base: u64,
+) {
+    let il0 = std.simd.u8x16.from_array(SIMD_INTER_LO_0)
+    let ih0 = std.simd.u8x16.from_array(SIMD_INTER_HI_0)
+    let il1 = std.simd.u8x16.from_array(SIMD_INTER_LO_1)
+    let ih1 = std.simd.u8x16.from_array(SIMD_INTER_HI_1)
+    let one = std.simd.u8x16.splat(1u8)
+    let zero = std.simd.u8x16.splat(0u8)
+    let out_a: [u8; 16] = SIMD_ZERO_U8
+    let out_b: [u8; 16] = SIMD_ZERO_U8
+    let p0 = std.bytes.load_i16_le(last_vertex, k)
+    let p1 = std.bytes.load_i16_le(last_vertex, k + 2)
+    let base: u64 = 0
+    while base < block_count {
+        let lo0 = std.simd.u8x16.load(planes, base)
+        let hi0 = std.simd.u8x16.load(planes, plane_stride + base)
+        let neg0 = std.simd.u8x16.wrapping_sub(zero, lo0 & one)
+        let u_lo0 = ((lo0 >> 1u8) | ((hi0 & one) << 7u8)) ^ neg0
+        let u_hi0 = (hi0 >> 1u8) ^ neg0
+        let lo1 = std.simd.u8x16.load(planes, 2 * plane_stride + base)
+        let hi1 = std.simd.u8x16.load(planes, 3 * plane_stride + base)
+        let neg1 = std.simd.u8x16.wrapping_sub(zero, lo1 & one)
+        let u_lo1 = ((lo1 >> 1u8) | ((hi1 & one) << 7u8)) ^ neg1
+        let u_hi1 = (hi1 >> 1u8) ^ neg1
+        let inter_a0 = std.simd.u8x16.swizzle(u_lo0, il0) | std.simd.u8x16.swizzle(u_hi0, ih0)
+        let r_a0 = std.simd.i16x8.wrapping_add(simd_prefix_sum_i16x8(inter_a0), std.simd.i16x8.splat(p0))
+        let inter_b0 = std.simd.u8x16.swizzle(u_lo1, il0) | std.simd.u8x16.swizzle(u_hi1, ih0)
+        let r_b0 = std.simd.i16x8.wrapping_add(simd_prefix_sum_i16x8(inter_b0), std.simd.i16x8.splat(p1))
+        std.simd.i16x8.store(r_a0, mut out_a, 0)
+        std.simd.i16x8.store(r_b0, mut out_b, 0)
+        let rem0 = block_count - base
+        let n0 = if rem0 < 8 { rem0 } else { 8 }
+        let voff = dst_base + k + base * vertex_size
+        for i in 0..n0 {
+            let w = std.bytes.load_u16_le(out_a, i * 2).to_u32()
+                | (std.bytes.load_u16_le(out_b, i * 2).to_u32() << 16)
+            std.bytes.store_u32_le_slice(mut dst, voff, w)
+            voff += vertex_size
+        }
+        // Deliberately drop predictor carry into the base + 8 half.
+        p0 = 0i16
+        p1 = 0i16
+        if base + 8 < block_count {
+            let inter_a1 = std.simd.u8x16.swizzle(u_lo0, il1) | std.simd.u8x16.swizzle(u_hi0, ih1)
+            let r_a1 = std.simd.i16x8.wrapping_add(simd_prefix_sum_i16x8(inter_a1), std.simd.i16x8.splat(p0))
+            p0 = std.simd.i16x8.lane(r_a1, 7)
+            let inter_b1 = std.simd.u8x16.swizzle(u_lo1, il1) | std.simd.u8x16.swizzle(u_hi1, ih1)
+            let r_b1 = std.simd.i16x8.wrapping_add(simd_prefix_sum_i16x8(inter_b1), std.simd.i16x8.splat(p1))
+            p1 = std.simd.i16x8.lane(r_b1, 7)
+            std.simd.i16x8.store(r_a1, mut out_a, 0)
+            std.simd.i16x8.store(r_b1, mut out_b, 0)
+            let rem1 = block_count - (base + 8)
+            let n1 = if rem1 < 8 { rem1 } else { 8 }
+            for i in 0..n1 {
+                let w = std.bytes.load_u16_le(out_a, i * 2).to_u32()
+                    | (std.bytes.load_u16_le(out_b, i * 2).to_u32() << 16)
+                std.bytes.store_u32_le_slice(mut dst, voff, w)
+                voff += vertex_size
+            }
+        }
+        base += 16
+    }
+}
+
+priv fn check_delta_equiv(mut t: std.Tape, target: DeltaTarget) -> bool {
+    let planes: [u8; 1024] = [0u8; 1024]
+    let bc = t.uint_span(1, 256)
+    let ps = ((bc + 15) / 16) * 16
+    for i in 0..(ps * 4) {
+        planes[i] = t.draw<u8>()
+    }
+    let stride = match t.pick(3) {
+        0 => 4u64,
+        1 => 8u64,
+        _ => 20u64,
+    }
+    let k = t.pick(stride / 4) * 4
+    let pad_before = t.pick(3)
+    let dst_base = pad_before * stride
+    let dst_len = (pad_before + bc + 1) * stride
+    let last_v: [u8; 20] = [0u8; 20]
+    for i in 0..stride {
+        last_v[i] = t.draw<u8>()
+    }
+    let ref_out = std.bytes.Bytes.zeroed(dst_len).into_vec()
+    let got_out = std.bytes.Bytes.zeroed(dst_len).into_vec()
+    fill_sentinel(mut ref_out.view_of_mut())
+    fill_sentinel(mut got_out.view_of_mut())
+    match target {
+        .Ch0Simd => {
+            decode_deltas_ch0_scalar(planes, ps, bc, stride, last_v, k, mut ref_out.view_of_mut(), dst_base)
+            decode_deltas_ch0_simd(planes, ps, bc, stride, last_v, k, mut got_out.view_of_mut(), dst_base)
+        },
+        .Ch1Simd => {
+            decode_deltas_ch1_scalar(planes, ps, bc, stride, last_v, k, mut ref_out.view_of_mut(), dst_base)
+            decode_deltas_ch1_simd(planes, ps, bc, stride, last_v, k, mut got_out.view_of_mut(), dst_base)
+        },
+        .Ch0DropCarry => {
+            decode_deltas_ch0_scalar(planes, ps, bc, stride, last_v, k, mut ref_out.view_of_mut(), dst_base)
+            decode_deltas_ch0_mutant_drop_carry(planes, ps, bc, stride, last_v, k, mut got_out.view_of_mut(), dst_base)
+        },
+        .Ch0SwapTranspose => {
+            decode_deltas_ch0_scalar(planes, ps, bc, stride, last_v, k, mut ref_out.view_of_mut(), dst_base)
+            decode_deltas_ch0_mutant_swap_transpose(planes, ps, bc, stride, last_v, k, mut got_out.view_of_mut(), dst_base)
+        },
+        .Ch1DropHalfCarry => {
+            decode_deltas_ch1_scalar(planes, ps, bc, stride, last_v, k, mut ref_out.view_of_mut(), dst_base)
+            decode_deltas_ch1_mutant_drop_half_carry(planes, ps, bc, stride, last_v, k, mut got_out.view_of_mut(), dst_base)
+        },
+    }
+    ref_out.view_of() == got_out.view_of()
+}
+
+test "property: SIMD unzigzag and prefix sum match scalar reference" {
+    verify.property(seed: 20261228, trials: 200) { mut t =>
+        let target = if t.pick(2) == 0 { DeltaTarget.Ch0Simd } else { DeltaTarget.Ch1Simd }
+        check_delta_equiv(mut t, target)
     }
 }
 
 test "mutation: SIMD-vs-scalar property catches broken delta mutants" {
-    let ch0_proof = verify.check(verify.TrialOptions { seed: 20261228, trials: 200, name: "ch0_drop_carry" }) { mut t =>
-        let planes: [u8; 256] = [0u8; 256]
-        let bc = t.uint_span(1, 64)
-        let ps = ((bc + 15) / 16) * 16
-        for i in 0..(ps * 4) {
-            planes[i] = t.draw<u8>()
-        }
-        let last_v: [u8; 4] = [t.draw<u8>(), t.draw<u8>(), t.draw<u8>(), t.draw<u8>()]
-        let s_out = std.bytes.Bytes.zeroed(bc * 4).into_vec()
-        let v_out = std.bytes.Bytes.zeroed(bc * 4).into_vec()
-        decode_deltas_ch0_scalar(planes, ps, bc, 4, last_v, 0, mut s_out.view_of_mut(), 0)
-        decode_deltas_ch0_mutant_drop_carry(planes, ps, bc, 4, last_v, 0, mut v_out.view_of_mut(), 0)
-        s_out.view_of() == v_out.view_of()
+    let ch0_carry = verify.check(verify.TrialOptions { seed: 20261228, trials: 200, name: "ch0_drop_u8x32_carry" }) { mut t =>
+        check_delta_equiv(mut t, .Ch0DropCarry)
     }
-    let ch1_proof = verify.check(verify.TrialOptions { seed: 20261229, trials: 200, name: "ch1_wrong_predictor" }) { mut t =>
-        let planes: [u8; 256] = [0u8; 256]
-        let bc = t.uint_span(1, 64)
-        let ps = ((bc + 15) / 16) * 16
-        for i in 0..(ps * 4) {
-            planes[i] = t.draw<u8>()
-        }
-        let last_v: [u8; 4] = [t.draw<u8>(), t.draw<u8>(), t.draw<u8>(), t.draw<u8>()]
-        let bad_last_v: [u8; 4] = [last_v[0] ^ 1u8, last_v[1], last_v[2], last_v[3]]
-        let s_out = std.bytes.Bytes.zeroed(bc * 4).into_vec()
-        let v_out = std.bytes.Bytes.zeroed(bc * 4).into_vec()
-        decode_deltas_ch1_scalar(planes, ps, bc, 4, last_v, 0, mut s_out.view_of_mut(), 0)
-        decode_deltas_ch1_simd(planes, ps, bc, 4, bad_last_v, 0, mut v_out.view_of_mut(), 0)
-        s_out.view_of() == v_out.view_of()
+    let ch0_transpose = verify.check(verify.TrialOptions { seed: 20261229, trials: 200, name: "ch0_swap_u8x32_transpose" }) { mut t =>
+        check_delta_equiv(mut t, .Ch0SwapTranspose)
+    }
+    let ch1_carry = verify.check(verify.TrialOptions { seed: 20261230, trials: 200, name: "ch1_drop_half_carry" }) { mut t =>
+        check_delta_equiv(mut t, .Ch1DropHalfCarry)
     }
     verify.assert_all_break([
-        verify.breaks("ch0_drop_carry_at_u8x32_boundary", ch0_proof, .{}),
-        verify.breaks("ch1_corrupt_initial_predictor", ch1_proof, .{}),
+        verify.breaks("ch0_drop_u8x32_boundary_carry", ch0_carry, .{}),
+        verify.breaks("ch0_swap_u8x32_transpose_lanes", ch0_transpose, .{}),
+        verify.breaks("ch1_drop_base_plus_8_carry", ch1_carry, .{}),
     ].to_vec())
 }
 
