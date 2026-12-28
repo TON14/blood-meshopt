@@ -174,9 +174,9 @@ pub fn bench_vertex_ch0_mixed_200k(mut b: std.perf.Bencher) -> u64 {
     let chk = 0u64
     while b.step() {
         decode_vertex_buffer_into(src.view_of(), count, stride, mut dst.view_of_mut()) catch { Error { .. } => { assert false; return 0 } }
-        chk = dst[0].to_u64() ^ (dst[dst.len() / 2].to_u64() << 8) ^ (dst[dst.len() - 1].to_u64() << 16)
+        chk = (dst[0].to_u64() ^ (dst[dst.len() / 2].to_u64() << 8) ^ (dst[dst.len() - 1].to_u64() << 16)).black_box()
     }
-    chk.black_box()
+    chk
 }
 
 pub fn bench_vertex_ch0_4bit_200k(mut b: std.perf.Bencher) -> u64 {
@@ -187,9 +187,9 @@ pub fn bench_vertex_ch0_4bit_200k(mut b: std.perf.Bencher) -> u64 {
     let chk = 0u64
     while b.step() {
         decode_vertex_buffer_into(src.view_of(), count, stride, mut dst.view_of_mut()) catch { Error { .. } => { assert false; return 0 } }
-        chk = dst[0].to_u64() ^ (dst[dst.len() / 2].to_u64() << 8) ^ (dst[dst.len() - 1].to_u64() << 16)
+        chk = (dst[0].to_u64() ^ (dst[dst.len() / 2].to_u64() << 8) ^ (dst[dst.len() - 1].to_u64() << 16)).black_box()
     }
-    chk.black_box()
+    chk
 }
 
 pub fn bench_vertex_ch1_mixed_200k(mut b: std.perf.Bencher) -> u64 {
@@ -200,9 +200,9 @@ pub fn bench_vertex_ch1_mixed_200k(mut b: std.perf.Bencher) -> u64 {
     let chk = 0u64
     while b.step() {
         decode_vertex_buffer_into(src.view_of(), count, stride, mut dst.view_of_mut()) catch { Error { .. } => { assert false; return 0 } }
-        chk = dst[0].to_u64() ^ (dst[dst.len() / 2].to_u64() << 8) ^ (dst[dst.len() - 1].to_u64() << 16)
+        chk = (dst[0].to_u64() ^ (dst[dst.len() / 2].to_u64() << 8) ^ (dst[dst.len() - 1].to_u64() << 16)).black_box()
     }
-    chk.black_box()
+    chk
 }
 
 pub fn bench_filter_oct8_200k(mut b: std.perf.Bencher) -> u64 {
@@ -213,11 +213,11 @@ pub fn bench_filter_oct8_200k(mut b: std.perf.Bencher) -> u64 {
     b.set_bytes_per_iter(count * stride)
     let chk = 0u64
     while b.step() {
-        let _ = std.slice.copy_bytes(mut work.view_of_mut(), orig.view_of())
+        assert std.slice.copy_bytes(mut work.view_of_mut(), orig.view_of()) == orig.len()
         decode_filter_oct(mut work.view_of_mut(), count, stride) catch { Error { .. } => { assert false; return 0 } }
-        chk = work[0].to_u64() ^ (work[work.len() / 2].to_u64() << 8) ^ (work[work.len() - 1].to_u64() << 16)
+        chk = (work[0].to_u64() ^ (work[work.len() / 2].to_u64() << 8) ^ (work[work.len() - 1].to_u64() << 16)).black_box()
     }
-    chk.black_box()
+    chk
 }
 
 pub fn bench_filter_oct16_200k(mut b: std.perf.Bencher) -> u64 {
@@ -228,11 +228,11 @@ pub fn bench_filter_oct16_200k(mut b: std.perf.Bencher) -> u64 {
     b.set_bytes_per_iter(count * stride)
     let chk = 0u64
     while b.step() {
-        let _ = std.slice.copy_bytes(mut work.view_of_mut(), orig.view_of())
+        assert std.slice.copy_bytes(mut work.view_of_mut(), orig.view_of()) == orig.len()
         decode_filter_oct(mut work.view_of_mut(), count, stride) catch { Error { .. } => { assert false; return 0 } }
-        chk = work[0].to_u64() ^ (work[work.len() / 2].to_u64() << 8) ^ (work[work.len() - 1].to_u64() << 16)
+        chk = (work[0].to_u64() ^ (work[work.len() / 2].to_u64() << 8) ^ (work[work.len() - 1].to_u64() << 16)).black_box()
     }
-    chk.black_box()
+    chk
 }
 
 pub fn bench_filter_exp_200k(mut b: std.perf.Bencher) -> u64 {
@@ -243,9 +243,9 @@ pub fn bench_filter_exp_200k(mut b: std.perf.Bencher) -> u64 {
     b.set_bytes_per_iter(count * stride)
     let chk = 0u64
     while b.step() {
-        let _ = std.slice.copy_bytes(mut work.view_of_mut(), orig.view_of())
+        assert std.slice.copy_bytes(mut work.view_of_mut(), orig.view_of()) == orig.len()
         decode_filter_exp(mut work.view_of_mut(), count, stride) catch { Error { .. } => { assert false; return 0 } }
-        chk = work[0].to_u64() ^ (work[work.len() / 2].to_u64() << 8) ^ (work[work.len() - 1].to_u64() << 16)
+        chk = (work[0].to_u64() ^ (work[work.len() / 2].to_u64() << 8) ^ (work[work.len() - 1].to_u64() << 16)).black_box()
     }
-    chk.black_box()
+    chk
 }
