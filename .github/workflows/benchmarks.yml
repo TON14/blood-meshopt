@@ -74,18 +74,31 @@ jobs:
             sudo apt-get install -y --no-install-recommends g++ clang lld
           fi
 
+      - name: Record CPU and governor metadata
+        run: |
+          set -euo pipefail
+          {
+            echo "### Host CPU metadata"
+            lscpu | grep -E '^(Model name|Architecture|CPU\(s\)|Thread\(s\)|Core\(s\)|L1d|L2|L3):' || true
+            echo "scaling_governor: $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo unavailable)"
+            echo "perf_event_paranoid: $(cat /proc/sys/kernel/perf_event_paranoid 2>/dev/null || echo unavailable)"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Run blood bench & head-to-head benchmark suite
         run: |
           set -euo pipefail
-          blood pkg fetch
-          blood bench --samples 15
+          blood pkg fetch --frozen
+          # Skip --hw: GitHub-hosted Linux VMs typically restrict perf_event_open / PMU access.
+          blood bench --samples 15 --save blood-bench.json
           python3 bench/run.py --fetch --cache-dir "$RUNNER_TEMP/upstreams" --report benchmark-report.json --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Upload benchmark report
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: benchmark-report
-          path: benchmark-report.json
+          path: |
+            benchmark-report.json
+            blood-bench.json
           if-no-files-found: error
 
   attach-report:
@@ -105,8 +118,10 @@ jobs:
           name: benchmark-report
           path: .
 
-      - name: Attach benchmark-report.json to release
+      - name: Attach benchmark-report.json and blood-bench.json to release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
-          files: benchmark-report.json
+          files: |
+            benchmark-report.json
+            blood-bench.json
           fail_on_unmatched_files: true

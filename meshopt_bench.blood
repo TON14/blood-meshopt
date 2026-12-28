@@ -205,6 +205,23 @@ pub fn bench_vertex_ch1_mixed_200k(mut b: std.perf.Bencher) -> u64 {
     chk
 }
 
+// Pure copy baseline matching FILTER_OCT8 buffer size (800 KB) to isolate
+// `std.slice.copy_bytes` cost from the `decode_filter_*` kernels below
+// (FILTER_* keep copy_bytes inside `b.step()` to stay apples-to-apples with c_bench.cpp).
+pub fn bench_copy_bytes_800k(mut b: std.perf.Bencher) -> u64 {
+    let count = 200000u64
+    let stride = 4u64
+    let orig = bench_build_oct_buf(count, stride)
+    let work = orig.clone()
+    b.set_bytes_per_iter(count * stride)
+    let chk = 0u64
+    while b.step() {
+        assert std.slice.copy_bytes(mut work.view_of_mut(), orig.view_of()) == orig.len()
+        chk = (work[0].to_u64() ^ (work[work.len() / 2].to_u64() << 8) ^ (work[work.len() - 1].to_u64() << 16)).black_box()
+    }
+    chk
+}
+
 pub fn bench_filter_oct8_200k(mut b: std.perf.Bencher) -> u64 {
     let count = 200000u64
     let stride = 4u64

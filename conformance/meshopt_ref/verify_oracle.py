@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import random
+import re
 import shutil
 import struct
 import subprocess
@@ -105,8 +106,14 @@ def sync_and_build_cli(repo_root: Path, cli_app_src: Path, cli_ws: Path) -> Path
     lock_src = repo_root / "package.lock"
     if lock_src.is_file():
         shutil.copy2(lock_src, cli_ws / "package.lock")
+    pkg_p = meshopt_dst / "package.blood"
+    pkg_txt = pkg_p.read_text(encoding="utf-8")
+    m = re.search(r'^\s*toolchain:\s*"([^"]+)"\s*\n', pkg_txt, re.M)
+    tc_line = f'    toolchain: "{m.group(1)}"\n' if m else ""
+    if m:
+        pkg_p.write_text(pkg_txt[:m.start()] + pkg_txt[m.end():], encoding="utf-8")
     (cli_ws / "workspace.blood").write_text(
-        'Workspace {\n    members: ["meshopt", "app"]\n}\n',
+        f'Workspace {{\n    members: ["meshopt", "app"]\n{tc_line}}}\n',
         encoding="utf-8",
     )
 

@@ -53,6 +53,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
         for _i in 0..iters {
             let t0 = std.perf.now_ns()
             if is_oct {
+                // Intentionally matches c_bench.cpp: copy_bytes/memcpy is timed alongside decodeFilterOct.
                 let _ = std.slice.copy_bytes(mut dst.view_of_mut(), src.view_of())
                 meshopt.decode_filter_oct(mut dst.view_of_mut(), count, stride) catch { meshopt.Error { .. } => return 1 }
             } else {

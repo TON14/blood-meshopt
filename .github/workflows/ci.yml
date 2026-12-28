@@ -86,9 +86,17 @@ jobs:
         run: |
           set -euo pipefail
           blood --version
-          blood pkg fetch
+          blood pkg fetch --frozen
           blood check
           blood lint
+          blood lint --dead \
+            --entry meshopt.bench_vertex_ch0_mixed_200k \
+            --entry meshopt.bench_vertex_ch0_4bit_200k \
+            --entry meshopt.bench_vertex_ch1_mixed_200k \
+            --entry meshopt.bench_copy_bytes_800k \
+            --entry meshopt.bench_filter_oct8_200k \
+            --entry meshopt.bench_filter_oct16_200k \
+            --entry meshopt.bench_filter_exp_200k
           blood test
           blood test --release
           blood test --release --guard
@@ -103,7 +111,7 @@ jobs:
           mkdir -p "$WS/meshopt"
           python3 - "$PWD" "$WS" <<'PY'
           from pathlib import Path
-          import shutil, sys
+          import re, shutil, sys
 
           repo = Path(sys.argv[1])
           ws = Path(sys.argv[2])
@@ -127,8 +135,14 @@ jobs:
           shutil.copytree(repo / "conformance" / "wasm_smoke", ws / "wasm_smoke")
           if (repo / "package.lock").is_file():
               shutil.copy2(repo / "package.lock", ws / "package.lock")
+          pkg_p = ws / "meshopt" / "package.blood"
+          pkg_txt = pkg_p.read_text(encoding="utf-8")
+          m = re.search(r'^\s*toolchain:\s*"([^"]+)"\s*\n', pkg_txt, re.M)
+          tc_line = f'    toolchain: "{m.group(1)}"\n' if m else ""
+          if m:
+              pkg_p.write_text(pkg_txt[:m.start()] + pkg_txt[m.end():], encoding="utf-8")
           (ws / "workspace.blood").write_text(
-              'Workspace {\n    members: ["meshopt", "wasm_smoke"]\n}\n',
+              f'Workspace {{\n    members: ["meshopt", "wasm_smoke"]\n{tc_line}}}\n',
               encoding="utf-8",
           )
           PY

@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -89,6 +90,20 @@ def build_cpp_bench(mo_dir: Path, out_bin: Path, scalar: bool) -> None:
     subprocess.run(["g++", *flags, *[str(s) for s in srcs], "-o", str(out_bin)], check=True)
 
 
+def write_staged_workspace(ws: Path, lib_dir: Path, member_name: str) -> None:
+    """Hoist root-only `toolchain:` from member `package.blood` into `workspace.blood`."""
+    pkg_p = lib_dir / "package.blood"
+    txt = pkg_p.read_text(encoding="utf-8")
+    m = re.search(r'^\s*toolchain:\s*"([^"]+)"\s*\n', txt, re.M)
+    tc_line = f'    toolchain: "{m.group(1)}"\n' if m else ""
+    if m:
+        pkg_p.write_text(txt[:m.start()] + txt[m.end():], encoding="utf-8")
+    (ws / "workspace.blood").write_text(
+        f'Workspace {{\n    members: ["{lib_dir.name}", "{member_name}"]\n{tc_line}}}\n',
+        encoding="utf-8",
+    )
+
+
 def build_blood_bench_cli(ws: Path) -> Path:
     pkg_dst = ws / "meshopt"
     cli_dst = ws / "app"
@@ -96,7 +111,7 @@ def build_blood_bench_cli(ws: Path) -> Path:
     shutil.copytree(SCRIPT_DIR / "blood_cli", cli_dst)
     if (REPO_ROOT / "package.lock").is_file():
         shutil.copy2(REPO_ROOT / "package.lock", ws / "package.lock")
-    (ws / "workspace.blood").write_text('Workspace { members: ["meshopt", "app"] }\n')
+    write_staged_workspace(ws, pkg_dst, "app")
     out_bin = ws / "meshopt_bench_cli"
     subprocess.run(["blood", "build", "--release", "-o", str(out_bin)], cwd=cli_dst, check=True)
     return out_bin
@@ -109,7 +124,7 @@ def build_wasm_smoke(ws: Path) -> dict:
     shutil.copytree(REPO_ROOT / "conformance" / "wasm_smoke", wasm_ws / "wasm_smoke")
     if (REPO_ROOT / "package.lock").is_file():
         shutil.copy2(REPO_ROOT / "package.lock", wasm_ws / "package.lock")
-    (wasm_ws / "workspace.blood").write_text('Workspace { members: ["meshopt", "wasm_smoke"] }\n')
+    write_staged_workspace(wasm_ws, wasm_ws / "meshopt", "wasm_smoke")
     out_wasm = wasm_ws / "meshopt_smoke.wasm"
     subprocess.run(
         ["blood", "build", "meshopt_smoke", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "--release", "--opt", "z", "-o", str(out_wasm)],
@@ -131,7 +146,7 @@ def build_wasm_bench(ws: Path) -> Path:
     shutil.copytree(SCRIPT_DIR / "wasm_bench", wasm_ws / "wasm_bench")
     if (REPO_ROOT / "package.lock").is_file():
         shutil.copy2(REPO_ROOT / "package.lock", wasm_ws / "package.lock")
-    (wasm_ws / "workspace.blood").write_text('Workspace { members: ["meshopt", "wasm_bench"] }\n')
+    write_staged_workspace(wasm_ws, wasm_ws / "meshopt", "wasm_bench")
     out_wasm = wasm_ws / "meshopt_bench.wasm"
     subprocess.run(
         ["blood", "build", "meshopt_wasm_bench", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "--release", "--opt", "z", "-o", str(out_wasm)],
