@@ -426,9 +426,9 @@ priv fn zero_alloc_filter_color(mut dst: [u8], count: u64, stride: u64) fails { 
 }
 
 test "SIMD vertex decode matches scalar reference across all modes and strides" {
-    // 1. All bits modes (0, 1, 2, 4, 8) including all-zero fast paths and all-sentinel worst cases.
+    // 1. All bits modes (0, 1, 2, 4, 8) including all-zero fast paths and non-zero sentinel masks.
     let src_data: [u8; 32] = [
-        0x00u8, 0x00u8, 0xf3u8, 0xffu8, 0xd9u8, 0x64u8, 0x92u8, 0x49u8,
+        0x25u8, 0x81u8, 0xf3u8, 0xffu8, 0xd9u8, 0x64u8, 0x92u8, 0x49u8,
         0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
         0x99u8, 0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0xeeu8, 0xf0u8, 0x0fu8,
         0x12u8, 0x34u8, 0x56u8, 0x78u8, 0x9au8, 0xbcu8, 0xdeu8, 0xf1u8,
@@ -512,6 +512,21 @@ test "SIMD vertex decode matches scalar reference across all modes and strides" 
             decode_filter_oct(mut bv.view_of_mut(), cnt, stride)?
             assert bv.view_of() == bs.view_of()
         }
+        // Verify iz <= 0 fallback inside 4-lane SIMD loop fails identically to scalar
+        let bad_oct = std.bytes.Bytes.zeroed(4 * stride).into_vec()
+        for k in 0..4u64 {
+            let boff = k * stride
+            if stride == 4 {
+                bad_oct[boff + 2] = if k == 2 { 0u8 } else { 127u8 }
+            } else {
+                bad_oct[boff + 4] = if k == 2 { 0u8 } else { 0xffu8 }
+                bad_oct[boff + 5] = if k == 2 { 0u8 } else { 0x7fu8 }
+            }
+        }
+        let bad_oct_v = bad_oct.clone()
+        let es = try { decode_filter_oct_scalar(mut bad_oct.view_of_mut(), 4, stride)?; false } catch { Error { kind, .. } => kind == .InvalidData }
+        let ev = try { decode_filter_oct(mut bad_oct_v.view_of_mut(), 4, stride)?; false } catch { Error { kind, .. } => kind == .InvalidData }
+        assert es && ev
     }
 }
 

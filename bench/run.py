@@ -4,8 +4,8 @@
 Compares blood-meshopt (pure Blood, safe, bounds/overflow-checked, std.simd) against:
   - C++ zeux/meshoptimizer v1.3 SIMD (-O3 -march=x86-64-v3)
   - C++ zeux/meshoptimizer v1.3 scalar (-O3 -DMESHOPTIMIZER_NO_SIMD)
-  - Optional Rust `meshopt-decoder` (--rust: --release and -C overflow-checks=yes)
-  - WASM wasm32-unknown-unknown --emit cdylib --release --opt z (0 imports, raw/gzip size + V8 warm ms)
+  - Pure-Blood warm in-process benchmark (`blood-meshopt` vs C++ `zeux/meshoptimizer v1.3` SIMD & scalar)
+  - Blood WASM (wasm32-unknown-unknown --emit cdylib --release --opt z, 0 imports, raw/gzip size + V8 warm ms)
 
 Verifies byte-exact SHA-256 output parity across every implementation.
 """
@@ -30,7 +30,7 @@ PINNED_PATH = REPO_ROOT / "conformance" / "pinned-commits.json"
 WASM_CHECK = REPO_ROOT / "conformance" / "check_wasm_imports.py"
 
 IGNORE_PATTERNS = (
-    ".git", "conformance", "bench", ".github", ".blood", ".blood*",
+    ".git", "conformance", "bench", "*_bench.blood", ".github", ".blood", ".blood*",
     "build", "__pycache__", "*.pyc", "*.o", "*.a", "*.wasm",
     "conformance-report.json", "benchmark-report.json",
 )
@@ -46,21 +46,32 @@ def sha256_file(p: Path) -> str:
 
 def run_json(cmd: list[str], cwd: Path | None = None) -> dict:
     p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=True)
-    return json.loads(p.stdout.strip().splitlines()[-1])
+    lines = [ln for ln in p.stdout.strip().splitlines() if ln.strip()]
+    if not lines:
+        raise RuntimeError(f"command produced empty stdout: {cmd}")
+    return json.loads(lines[-1])
 
 
 def ensure_meshoptimizer(path: Path, pinned: dict) -> None:
-    if (path / "src" / "vertexcodec.cpp").is_file():
-        return
     spec = pinned["upstreams"]["meshoptimizer"]
+    expected = spec["commit"]
+    if (path / ".git").exists():
+        r = subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"], capture_output=True, text=True)
+        if r.returncode == 0 and r.stdout.strip() == expected and (path / "src" / "vertexcodec.cpp").is_file():
+            return
+    if path.exists():
+        shutil.rmtree(path)
     path.mkdir(parents=True, exist_ok=True)
     for cmd in [
         ["git", "init", str(path)],
         ["git", "-C", str(path), "remote", "add", "origin", spec["url"]],
-        ["git", "-C", str(path), "fetch", "--depth", "1", "origin", spec["commit"]],
+        ["git", "-C", str(path), "fetch", "--depth", "1", "origin", expected],
         ["git", "-C", str(path), "checkout", "--detach", "FETCH_HEAD"],
     ]:
         subprocess.run(cmd, check=True, capture_output=True, text=True)
+    actual = subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    if actual != expected:
+        raise RuntimeError(f"meshoptimizer HEAD mismatch: expected {expected}, got {actual}")
 
 
 def build_cpp_bench(mo_dir: Path, out_bin: Path, scalar: bool) -> None:
@@ -70,13 +81,15 @@ def build_cpp_bench(mo_dir: Path, out_bin: Path, scalar: bool) -> None:
         mo_dir / "src" / "indexcodec.cpp",
         mo_dir / "src" / "vertexfilter.cpp",
     ]
-    flags = ["-O3", "-march=x86-64-v3", "-std=c++17", f"-I{mo_dir}"]
+    flags = ["-O3", "-std=c++17", f"-I{mo_dir}"]
+    if platform.machine() in ("x86_64", "AMD64"):
+        flags.append("-march=x86-64-v3")
     if scalar:
         flags.append("-DMESHOPTIMIZER_NO_SIMD")
     subprocess.run(["g++", *flags, *[str(s) for s in srcs], "-o", str(out_bin)], check=True)
 
 
-def build_blood_bench_cli(ws: Path, lto: bool = False) -> Path:
+def build_blood_bench_cli(ws: Path) -> Path:
     pkg_dst = ws / "meshopt"
     cli_dst = ws / "app"
     shutil.copytree(REPO_ROOT, pkg_dst, ignore=shutil.ignore_patterns(*IGNORE_PATTERNS))
@@ -84,12 +97,8 @@ def build_blood_bench_cli(ws: Path, lto: bool = False) -> Path:
     if (REPO_ROOT / "package.lock").is_file():
         shutil.copy2(REPO_ROOT / "package.lock", ws / "package.lock")
     (ws / "workspace.blood").write_text('Workspace { members: ["meshopt", "app"] }\n')
-    out_bin = ws / ("meshopt_bench_cli_lto" if lto else "meshopt_bench_cli")
-    cmd = ["blood", "build", "--release"]
-    if lto:
-        cmd.extend(["--lto", "thin"])
-    cmd.extend(["-o", str(out_bin)])
-    subprocess.run(cmd, cwd=cli_dst, check=True)
+    out_bin = ws / "meshopt_bench_cli"
+    subprocess.run(["blood", "build", "--release", "-o", str(out_bin)], cwd=cli_dst, check=True)
     return out_bin
 
 
@@ -157,7 +166,7 @@ def main() -> int:
         cpp_scalar = td / "cpp_scalar"
         build_cpp_bench(mo_dir, cpp_simd, scalar=False)
         build_cpp_bench(mo_dir, cpp_scalar, scalar=True)
-        blood_cli = build_blood_bench_cli(td / "b_ws", lto=False)
+        blood_cli = build_blood_bench_cli(td / "b_ws")
         wasm_info = build_wasm_smoke(td)
         wasm_bench_bin = build_wasm_bench(td) if shutil.which("node") else None
 

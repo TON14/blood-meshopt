@@ -100,6 +100,8 @@ jobs:
           ignore = shutil.ignore_patterns(
               ".git",
               "conformance",
+              "bench",
+              "*_bench.blood",
               ".github",
               ".blood",
               ".blood*",

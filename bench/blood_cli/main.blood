@@ -23,10 +23,20 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
         let warmup = parse_u64_arg(args[5])?
         let iters = parse_u64_arg(args[6])?
 
+        if iters == 0 {
+            std.sys.Stdio.eprintln("iters must be >= 1")
+            return 2
+        }
         let src = std.sys.Fs.read(in_path)?
-        let total = count * stride
-        let dst = std.bytes.Bytes.zeroed(total).into_vec()
+        let total = count.checked_mul(stride) catch {
+            _ => { std.sys.Stdio.eprintln("count * stride overflow"); return 2 },
+        }
         let is_oct = mode_s == "FILTER_OCT"
+        if is_oct && src.len() != total {
+            std.sys.Stdio.eprintln("FILTER_OCT src length mismatch")
+            return 2
+        }
+        let dst = std.bytes.Bytes.zeroed(total).into_vec()
         let mode = if is_oct { meshopt.Mode.Attributes } else { meshopt.parse_mode(mode_s) catch { meshopt.Error { .. } => return 2 } }
 
         for _w in 0..warmup {
@@ -49,7 +59,9 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
                 meshopt.decode_buffer_into(src.view_of(), count, stride, mode, .None, mut dst.view_of_mut()) catch { meshopt.Error { .. } => return 1 }
             }
             let t1 = std.perf.now_ns()
-            sink = sink ^ dst[0].to_u64() ^ dst[dst.len() - 1].to_u64()
+            if dst.len() > 0 {
+                sink = sink ^ dst[0].to_u64() ^ dst[dst.len() - 1].to_u64()
+            }
             times_ns.push(t1 - t0)
         }
         let _ = sink.black_box()
@@ -60,7 +72,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
         let p95_ns = times_ns[p95_idx]
         let med_ms = med_ns.to_f64() / 1000000.0
         let p95_ms = p95_ns.to_f64() / 1000000.0
-        let mb_s = (total.to_f64() / 1048576.0) / (med_ms / 1000.0)
+        let mb_s = if med_ms > 0.0 { (total.to_f64() / 1048576.0) / (med_ms / 1000.0) } else { 0.0 }
         std.sys.Stdio.write_out("{\"median_ms\":$med_ms,\"p95_ms\":$p95_ms,\"throughput_mb_s\":$mb_s,\"out_bytes\":$total}\n")?
         0
     }

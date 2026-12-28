@@ -21,6 +21,11 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
       - name: Read Blood toolchain pin
         id: pin
         run: |
@@ -39,15 +44,18 @@ jobs:
         run: |
           set -euo pipefail
           DEST="$HOME/.blood/toolchains/$BLOOD_TAG"
-          if [ ! -x "$DEST/blood" ]; then
+          if [ ! -x "$DEST/blood" ] || [ "$(cat "$DEST/.archive-sha256" 2>/dev/null || true)" != "$BLOOD_SHA256" ]; then
             TMP_TAR="$(mktemp "$RUNNER_TEMP/blood-XXXXXX.tar.gz")"
             trap 'rm -f "$TMP_TAR"' EXIT
             curl -fsSL "$BLOOD_URL" -o "$TMP_TAR"
             printf '%s  %s\n' "$BLOOD_SHA256" "$TMP_TAR" | sha256sum -c -
-            mkdir -p "$DEST" "$HOME/.blood/bin"
+            rm -rf "$DEST"
+            mkdir -p "$DEST"
             tar -xzf "$TMP_TAR" -C "$DEST"
             chmod +x "$DEST/blood" "$DEST/blood-dev"
+            printf '%s\n' "$BLOOD_SHA256" > "$DEST/.archive-sha256"
           fi
+          mkdir -p "$HOME/.blood/bin"
           ln -sfn "toolchains/$BLOOD_TAG" "$HOME/.blood/default"
           ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
           ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
