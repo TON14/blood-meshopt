@@ -465,7 +465,7 @@ test "SIMD vertex decode matches scalar reference across all modes and strides" 
         last_v[i] = ((i * 41 + 7) & 0xff).to_u8()
     }
     for stride in [4u64, 8u64, 20u64] {
-        for bc in [1u64, 7u64, 8u64, 9u64, 15u64, 16u64, 17u64, 33u64, 64u64] {
+        for bc in [1u64, 7u64, 8u64, 9u64, 15u64, 16u64, 17u64, 32u64, 33u64, 48u64, 64u64] {
             let ps = ((bc + 15) / 16) * 16
             let dst_s = std.bytes.Bytes.zeroed(bc * stride).into_vec()
             let dst_v = std.bytes.Bytes.zeroed(bc * stride).into_vec()
@@ -558,22 +558,82 @@ test "zero-alloc @budget guarantees on decode_buffer_into and filters" {
 test "property: SIMD unzigzag and prefix sum match scalar reference" {
     verify.property(seed: 20261228, trials: 200) { mut t =>
         let planes: [u8; 256] = [0u8; 256]
-        for i in 0..64u64 {
+        let bc = t.uint_span(1, 64)
+        let ps = ((bc + 15) / 16) * 16
+        for i in 0..(ps * 4) {
             planes[i] = t.draw<u8>()
         }
         let last_v: [u8; 4] = [t.draw<u8>(), t.draw<u8>(), t.draw<u8>(), t.draw<u8>()]
-        let bc = t.uint_span(1, 16)
-        let s_out = std.bytes.Bytes.zeroed(bc * 4).into_vec()
-        let v_out = std.bytes.Bytes.zeroed(bc * 4).into_vec()
-        decode_deltas_ch0_scalar(planes, 16, bc, 4, last_v, 0, mut s_out.view_of_mut(), 0)
-        decode_deltas_ch0_simd(planes, 16, bc, 4, last_v, 0, mut v_out.view_of_mut(), 0)
+        let stride = match t.pick(3) {
+            0 => 4u64,
+            1 => 8u64,
+            _ => 20u64,
+        }
+        let s_out = std.bytes.Bytes.zeroed(bc * stride).into_vec()
+        let v_out = std.bytes.Bytes.zeroed(bc * stride).into_vec()
+        decode_deltas_ch0_scalar(planes, ps, bc, stride, last_v, 0, mut s_out.view_of_mut(), 0)
+        decode_deltas_ch0_simd(planes, ps, bc, stride, last_v, 0, mut v_out.view_of_mut(), 0)
         let ch0_ok = s_out.view_of() == v_out.view_of()
-        let s1_out = std.bytes.Bytes.zeroed(bc * 4).into_vec()
-        let v1_out = std.bytes.Bytes.zeroed(bc * 4).into_vec()
-        decode_deltas_ch1_scalar(planes, 16, bc, 4, last_v, 0, mut s1_out.view_of_mut(), 0)
-        decode_deltas_ch1_simd(planes, 16, bc, 4, last_v, 0, mut v1_out.view_of_mut(), 0)
+        let s1_out = std.bytes.Bytes.zeroed(bc * stride).into_vec()
+        let v1_out = std.bytes.Bytes.zeroed(bc * stride).into_vec()
+        decode_deltas_ch1_scalar(planes, ps, bc, stride, last_v, 0, mut s1_out.view_of_mut(), 0)
+        decode_deltas_ch1_simd(planes, ps, bc, stride, last_v, 0, mut v1_out.view_of_mut(), 0)
         ch0_ok && (s1_out.view_of() == v1_out.view_of())
     }
+}
+
+priv fn decode_deltas_ch0_mutant_drop_carry(
+    planes: [u8],
+    plane_stride: u64,
+    block_count: u64,
+    vertex_size: u64,
+    last_vertex: [u8],
+    k: u64,
+    mut dst: [u8],
+    dst_base: u64,
+) {
+    decode_deltas_ch0_simd(planes, plane_stride, block_count, vertex_size, last_vertex, k, mut dst, dst_base)
+    if block_count > 32 {
+        // Deliberately drop cross-lane carry after the first u8x32 chunk.
+        let off = dst_base + k + 32 * vertex_size
+        dst[off] = dst[off] ^ 1u8
+    }
+}
+
+test "mutation: SIMD-vs-scalar property catches broken delta mutants" {
+    let ch0_proof = verify.check(verify.TrialOptions { seed: 20261228, trials: 200, name: "ch0_drop_carry" }) { mut t =>
+        let planes: [u8; 256] = [0u8; 256]
+        let bc = t.uint_span(1, 64)
+        let ps = ((bc + 15) / 16) * 16
+        for i in 0..(ps * 4) {
+            planes[i] = t.draw<u8>()
+        }
+        let last_v: [u8; 4] = [t.draw<u8>(), t.draw<u8>(), t.draw<u8>(), t.draw<u8>()]
+        let s_out = std.bytes.Bytes.zeroed(bc * 4).into_vec()
+        let v_out = std.bytes.Bytes.zeroed(bc * 4).into_vec()
+        decode_deltas_ch0_scalar(planes, ps, bc, 4, last_v, 0, mut s_out.view_of_mut(), 0)
+        decode_deltas_ch0_mutant_drop_carry(planes, ps, bc, 4, last_v, 0, mut v_out.view_of_mut(), 0)
+        s_out.view_of() == v_out.view_of()
+    }
+    let ch1_proof = verify.check(verify.TrialOptions { seed: 20261229, trials: 200, name: "ch1_wrong_predictor" }) { mut t =>
+        let planes: [u8; 256] = [0u8; 256]
+        let bc = t.uint_span(1, 64)
+        let ps = ((bc + 15) / 16) * 16
+        for i in 0..(ps * 4) {
+            planes[i] = t.draw<u8>()
+        }
+        let last_v: [u8; 4] = [t.draw<u8>(), t.draw<u8>(), t.draw<u8>(), t.draw<u8>()]
+        let bad_last_v: [u8; 4] = [last_v[0] ^ 1u8, last_v[1], last_v[2], last_v[3]]
+        let s_out = std.bytes.Bytes.zeroed(bc * 4).into_vec()
+        let v_out = std.bytes.Bytes.zeroed(bc * 4).into_vec()
+        decode_deltas_ch1_scalar(planes, ps, bc, 4, last_v, 0, mut s_out.view_of_mut(), 0)
+        decode_deltas_ch1_simd(planes, ps, bc, 4, bad_last_v, 0, mut v_out.view_of_mut(), 0)
+        s_out.view_of() == v_out.view_of()
+    }
+    verify.assert_all_break([
+        verify.breaks("ch0_drop_carry_at_u8x32_boundary", ch0_proof, .{}),
+        verify.breaks("ch1_corrupt_initial_predictor", ch1_proof, .{}),
+    ].to_vec())
 }
 
 test "property: vertex decoder handles arbitrary mutated bytes without crashing" {
