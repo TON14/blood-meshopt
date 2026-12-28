@@ -1,5 +1,8 @@
 # meshopt
 
+[![CI](https://github.com/TON14/blood-meshopt/actions/workflows/ci.yml/badge.svg)](https://github.com/TON14/blood-meshopt/actions/workflows/ci.yml)
+[![Conformance](https://github.com/TON14/blood-meshopt/actions/workflows/conformance.yml/badge.svg)](https://github.com/TON14/blood-meshopt/actions/workflows/conformance.yml)
+
 Pure-Blood, zero-FFI, zero-`unsafe` **meshoptimizer** bitstream decoder and post-decompression filters (`namespace meshopt`, `caps: []`), covering `KHR_meshopt_compression` and `EXT_meshopt_compression` (versions `0` and `1`).
 
 ## Features
@@ -49,8 +52,30 @@ Verified byte-for-byte against compiled C++ `zeux/meshoptimizer` `v1.3` (scalar 
 | Synthetic `TRIANGLES` (`v0` & `v1`, strides `2/4`, strips, soup, resets, high indices) | **32 / 32 exact** |
 | Synthetic `INDICES` (`v0` & `v1`, strides `2/4`, bimodal, 5-byte varints) | **24 / 24 exact** |
 | Post-decompression filters (`OCTAHEDRAL` 4/8 `K=2..16`, `QUATERNION` `K=4..16`, `EXPONENTIAL` 4..16, `COLOR` 4/8 `K=2..16`) | **61 / 61 exact** |
-| Mutation/random fuzzing & overflow bombs | **5,000 / 5,000, 0 crashes, 0 both-OK diffs** *(4 invalid mutated `TRIANGLES` rejected by strict unwritten-FIFO check)* |
+| Mutation/random fuzzing & overflow bombs | **5,000 / 5,000, 0 crashes, 0 both-OK diffs, 0 false accepts** *(250 cross-checked against C++; 4 invalid mutated `TRIANGLES` rejected by strict unwritten-FIFO check: `InvalidData`)* |
 | `blood check`, `blood lint` (`{"lexicon": true}`), `blood test` | **0 errors, 0 findings, 7 / 7 PASS** |
+| WASM smoke `cdylib` (`wasm32-unknown-unknown --release --opt z`) | **0 imports, 19,722 B raw / 8,778 B gzip (`-9`)** |
+
+### Why These Checks Exist
+
+- **CI (`.github/workflows/ci.yml`):** Runs on every push and pull request to `main` using the SHA256-verified Blood toolchain pinned in `conformance/pinned-commits.json`. It enforces `blood check`, `blood lint`, `blood test`, and builds `conformance/wasm_smoke` as a `wasm32-unknown-unknown` `cdylib` verified by `conformance/check_wasm_imports.py` to declare zero host imports.
+- **Conformance (`.github/workflows/conformance.yml`):** Runs weekly, on release tags (`v*`), and on manual dispatch. It fetches pinned `zeux/meshoptimizer` (`v1.3`) and sparse `KhronosGroup/glTF-Sample-Assets` commits from `conformance/pinned-commits.json`, compiles the scalar C++ oracle (`-O2 -DMESHOPTIMIZER_NO_SIMD`), diffs every buffer byte-for-byte against a freshly built Blood CLI, uploads `conformance-report.json`, and attaches it to tagged GitHub releases.
+
+### Reproduce Locally
+
+Run the full differential oracle (fetches pinned upstreams into `conformance/.cache/upstreams`, compiles the C++ reference oracle in a temporary directory, and writes `conformance-report.json`):
+
+```sh
+python3 conformance/run.py --fetch
+```
+
+Run offline against existing checkouts:
+
+```sh
+python3 conformance/run.py \
+  --meshoptimizer-dir /path/to/meshoptimizer \
+  --samples-dir /path/to/glTF-Sample-Assets
+```
 
 ### Throughput (200k vertices × 20 B: `792.2 KB` → `3.81 MB`, cold spawn + disk I/O + decode + write)
 

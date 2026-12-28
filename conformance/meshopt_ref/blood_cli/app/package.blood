@@ -1,0 +1,8 @@
+Package {
+    name: "meshopt_cli"
+    entry: "meshopt_cli.main"
+    deps: [
+        Dep { name: "meshopt", source: .Path { path: "../meshopt" } }
+    ]
+    caps: [.Env, .Fs, .Stdio]
+}

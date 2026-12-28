@@ -1,0 +1,23 @@
+namespace meshopt_smoke
+
+@export("meshopt_smoke_decode")
+pub fn meshopt_smoke_decode(src: [u8], count: u64, stride: u64, mode: u32, filter: u32, mut dst: [u8]) -> u32 {
+    let m = match mode {
+        0 => meshopt.Mode.Attributes,
+        1 => meshopt.Mode.Triangles,
+        2 => meshopt.Mode.Indices,
+        _ => return 2,
+    }
+    let f = match filter {
+        0 => meshopt.Filter.None,
+        1 => meshopt.Filter.Octahedral,
+        2 => meshopt.Filter.Quaternion,
+        3 => meshopt.Filter.Exponential,
+        4 => meshopt.Filter.Color,
+        _ => return 3,
+    }
+    meshopt.decode_buffer_into(src, count, stride, m, f, mut dst) catch {
+        meshopt.Error { .. } => return 1,
+    }
+    0
+}

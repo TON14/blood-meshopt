@@ -1,0 +1,8 @@
+Package {
+    name: "meshopt_smoke"
+    deps: [
+        Dep { name: "meshopt", source: .Path { path: "../meshopt" } }
+    ]
+    caps: []
+    ffi: Ffi { symbols: ["meshopt_smoke_decode"] }
+}

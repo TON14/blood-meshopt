@@ -1,0 +1,124 @@
+namespace meshopt_cli
+
+// Usage: meshopt_cli decode <mode> <filter> <count> <stride> <in> <out>
+//    or: meshopt_cli batch <manifest_path>
+// Each manifest line: mode<TAB>filter<TAB>count<TAB>stride<TAB>in_path<TAB>out_path
+// Outputs: OK <id> <len> or ERR <id> <kind>
+
+fn error_tag(k: meshopt.Error.Kind) -> str {
+    match k {
+        .InvalidHeader => "InvalidHeader",
+        .UnsupportedVersion => "UnsupportedVersion",
+        .InvalidArgument => "InvalidArgument",
+        .Truncated => "Truncated",
+        .TrailingData => "TrailingData",
+        .BufferOverflow => "BufferOverflow",
+        .InvalidData => "InvalidData",
+    }
+}
+
+fn split_tab(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes = std.bytes.of_str(line)
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == 9u8 {
+            let seg = std.bytes.to_str(bytes[start..i]) catch { _ => "" }
+            out.push(seg)
+            start = i + 1
+        }
+    }
+    let last = std.bytes.to_str(bytes[start..bytes.len()]) catch { _ => "" }
+    out.push(last)
+    out
+}
+
+fn run_one(mode_s: str, filter_s: str, count_s: str, stride_s: str, in_path: str, out_path: str) -> u64 needs { std.sys.Fs } fails { meshopt.Error, std.sys.IoError, std.Malformed, std.Overflow } {
+    let mode = meshopt.parse_mode(mode_s)?
+    let filter = meshopt.parse_filter(filter_s)?
+    let count = std.num.parse_u64(count_s)?
+    let stride = std.num.parse_u64(stride_s)?
+    let src = std.sys.Fs.read(in_path)?
+    let out = meshopt.decode_buffer(src.view_of(), count, stride, mode, filter)?
+    let n = out.len()
+    std.sys.Fs.write(out_path, out)?
+    n
+}
+
+fn outln(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$s\n")) catch { _ => {} }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() == 2 && args[0] == "batch" {
+        let manifest = std.sys.Fs.read_text(args[1]) catch {
+            e => {
+                outln("IOERR manifest")
+                return 2u8
+            },
+        }
+        let mbytes = std.bytes.of_str(manifest)
+        let at: u64 = 0
+        let idx: u64 = 0
+        while at < mbytes.len() {
+            let start = at
+            let end = std.bytes.next_line(mbytes, mut at)
+            if end == start {
+                continue
+            }
+            let line = std.bytes.to_str(mbytes[start..end]) catch { _ => continue }
+            let parts = split_tab(line)
+            if parts.len() != 6 {
+                outln("ERR $idx BadLine")
+                idx += 1
+                continue
+            }
+            let res = try {
+                let n = run_one(parts[0], parts[1], parts[2], parts[3], parts[4], parts[5])?
+                "OK $idx $n"
+            } catch {
+                meshopt.Error { kind, .. } => {
+                    let tag = error_tag(kind)
+                    "ERR $idx $tag"
+                },
+                std.sys.IoError { .. } => "ERR $idx IoError",
+                std.Malformed { .. } => "ERR $idx Malformed",
+                std.Overflow { .. } => "ERR $idx Overflow",
+            }
+            outln(res)
+            idx += 1
+        }
+        return 0u8
+    }
+
+    if args.len() == 7 && args[0] == "decode" {
+        let res = try {
+            let n = run_one(args[1], args[2], args[3], args[4], args[5], args[6])?
+            outln("OK $n")
+            0u8
+        } catch {
+            meshopt.Error { kind, message, offset } => {
+                let tag = error_tag(kind)
+                outln("ERR $tag $offset $message")
+                1u8
+            },
+            std.sys.IoError { .. } => {
+                outln("ERR IoError")
+                2u8
+            },
+            std.Malformed { .. } => {
+                outln("ERR Malformed")
+                2u8
+            },
+            std.Overflow { .. } => {
+                outln("ERR Overflow")
+                2u8
+            },
+        }
+        return res
+    }
+
+    outln("usage: meshopt_cli decode|batch ...")
+    2u8
+}

@@ -3,3 +3,8 @@
 *.o
 *.a
 *.wasm
+conformance-report.json
+__pycache__/
+*.pyc
+conformance/.cache/
+conformance/meshopt_ref/meshopt_oracle

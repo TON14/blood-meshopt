@@ -1,0 +1,123 @@
+name: Conformance
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+  schedule:
+    - cron: '0 4 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+jobs:
+  conformance:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+
+      - name: Read toolchain and upstream pins
+        id: pins
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import hashlib, json
+          data = json.load(open("conformance/pinned-commits.json", encoding="utf-8"))
+          pin = data["blood_toolchain"]
+          for key in ("version", "tag", "asset", "url", "sha256"):
+              print(f"{key}={pin[key]}")
+          up_blob = json.dumps(data["upstreams"], sort_keys=True, separators=(",", ":")).encode("utf-8")
+          print(f"upstreams_hash={hashlib.sha256(up_blob).hexdigest()}")
+          PY
+
+      - name: Cache Blood toolchain
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.blood
+          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ steps.pins.outputs.tag }}-${{ steps.pins.outputs.sha256 }}
+
+      - name: Install and verify Blood toolchain
+        env:
+          BLOOD_TAG: ${{ steps.pins.outputs.tag }}
+          BLOOD_URL: ${{ steps.pins.outputs.url }}
+          BLOOD_SHA256: ${{ steps.pins.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          DEST="$HOME/.blood/toolchains/$BLOOD_TAG"
+          if [ ! -x "$DEST/blood" ] || [ "$(cat "$DEST/.archive-sha256" 2>/dev/null || true)" != "$BLOOD_SHA256" ]; then
+            TMP_TAR="$(mktemp "$RUNNER_TEMP/blood-XXXXXX.tar.gz")"
+            trap 'rm -f "$TMP_TAR"' EXIT
+            curl -fsSL "$BLOOD_URL" -o "$TMP_TAR"
+            printf '%s  %s\n' "$BLOOD_SHA256" "$TMP_TAR" | sha256sum -c -
+            rm -rf "$DEST"
+            mkdir -p "$DEST"
+            tar -xzf "$TMP_TAR" -C "$DEST"
+            chmod +x "$DEST/blood" "$DEST/blood-dev"
+            printf '%s\n' "$BLOOD_SHA256" > "$DEST/.archive-sha256"
+          fi
+          mkdir -p "$HOME/.blood/bin"
+          ln -sfn "toolchains/$BLOOD_TAG" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Ensure clang and g++ are installed
+        run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1 || ! command -v g++ >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends clang g++
+          fi
+
+      - name: Cache pinned upstream oracle corpora
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/upstreams
+          key: meshopt-upstreams-${{ runner.os }}-${{ steps.pins.outputs.upstreams_hash }}
+
+      - name: Run differential conformance oracle
+        run: |
+          set -euo pipefail
+          blood --version
+          python3 conformance/run.py \
+            --fetch \
+            --cache-dir "$RUNNER_TEMP/upstreams" \
+            --report conformance-report.json \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload conformance report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: conformance-report
+          path: conformance-report.json
+          if-no-files-found: warn
+
+  attach-report:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: conformance
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download conformance report artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: conformance-report
+          path: .
+
+      - name: Attach conformance report to GitHub release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          files: conformance-report.json
+          fail_on_unmatched_files: true
