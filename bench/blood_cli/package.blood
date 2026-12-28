@@ -1,0 +1,7 @@
+Package {
+    name: "meshopt_bench_cli"
+    entry: "meshopt_bench_cli.main"
+    deps: [
+        Dep { name: "meshopt" }
+    ]
+}

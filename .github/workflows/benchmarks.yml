@@ -1,0 +1,75 @@
+name: Benchmarks
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+
+      - name: Read Blood toolchain pin
+        id: pin
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          pin = json.load(open("conformance/pinned-commits.json", encoding="utf-8"))["blood_toolchain"]
+          for key in ("version", "tag", "url", "sha256"):
+              print(f"{key}={pin[key]}")
+          PY
+
+      - name: Install Blood toolchain
+        env:
+          BLOOD_TAG: ${{ steps.pin.outputs.tag }}
+          BLOOD_URL: ${{ steps.pin.outputs.url }}
+          BLOOD_SHA256: ${{ steps.pin.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          DEST="$HOME/.blood/toolchains/$BLOOD_TAG"
+          if [ ! -x "$DEST/blood" ]; then
+            TMP_TAR="$(mktemp "$RUNNER_TEMP/blood-XXXXXX.tar.gz")"
+            trap 'rm -f "$TMP_TAR"' EXIT
+            curl -fsSL "$BLOOD_URL" -o "$TMP_TAR"
+            printf '%s  %s\n' "$BLOOD_SHA256" "$TMP_TAR" | sha256sum -c -
+            mkdir -p "$DEST" "$HOME/.blood/bin"
+            tar -xzf "$TMP_TAR" -C "$DEST"
+            chmod +x "$DEST/blood" "$DEST/blood-dev"
+          fi
+          ln -sfn "toolchains/$BLOOD_TAG" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Ensure g++, clang, and wasm-ld
+        run: |
+          set -euo pipefail
+          if ! command -v g++ >/dev/null 2>&1 || ! command -v clang >/dev/null 2>&1 || ! command -v wasm-ld >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends g++ clang lld
+          fi
+
+      - name: Run blood bench & head-to-head benchmark suite
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          blood bench --samples 15
+          python3 bench/run.py --fetch --cache-dir "$RUNNER_TEMP/upstreams" --report benchmark-report.json --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: benchmark-report
+          path: benchmark-report.json

@@ -1,0 +1,152 @@
+// Kernel: decode_filter_oct8_simd and decode_filter_oct16_simd use std.simd.f32x4 (abs/min/select/sqrt/div) in stride-specialized loops to reconstruct 4 octahedral vectors per iteration.
+// Reference: filter.blood#decode_filter_oct_scalar
+// Test: meshopt_tests.blood#SIMD vertex decode matches scalar reference across all modes and strides
+namespace meshopt
+
+@inline
+priv fn round_signed_clamp_f32(v: f32, limit: i32) -> i32 {
+    let r = if v >= 0.0f32 { (v + 0.5f32).to_i32() } else { (v - 0.5f32).to_i32() }
+    if r > limit { limit } else if r < -limit { -limit } else { r }
+}
+
+priv fn decode_filter_oct8_simd(mut data: [u8], count: u64) fails { Error } {
+    let max_v = std.simd.f32x4.splat(127.0f32)
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let out_x: [f32; 4] = [0.0f32; 4]
+    let out_y: [f32; 4] = [0.0f32; 4]
+    let out_z: [f32; 4] = [0.0f32; 4]
+    let len_arr: [f32; 4] = [0.0f32; 4]
+
+    let i: u64 = 0
+    while i + 4 <= count {
+        let off = i * 4
+        let iz0 = read_i8(data[off + 2])
+        let iz1 = read_i8(data[off + 6])
+        let iz2 = read_i8(data[off + 10])
+        let iz3 = read_i8(data[off + 14])
+        if iz0 <= 0 || iz1 <= 0 || iz2 <= 0 || iz3 <= 0 {
+            decode_filter_oct_scalar_range(mut data, i, count, 4)?
+            return
+        }
+        let x = std.simd.f32x4.from_array([
+            read_i8(data[off]).to_f32(),
+            read_i8(data[off + 4]).to_f32(),
+            read_i8(data[off + 8]).to_f32(),
+            read_i8(data[off + 12]).to_f32(),
+        ])
+        let y = std.simd.f32x4.from_array([
+            read_i8(data[off + 1]).to_f32(),
+            read_i8(data[off + 5]).to_f32(),
+            read_i8(data[off + 9]).to_f32(),
+            read_i8(data[off + 13]).to_f32(),
+        ])
+        let iz = std.simd.f32x4.from_array([iz0.to_f32(), iz1.to_f32(), iz2.to_f32(), iz3.to_f32()])
+        let z = std.simd.f32x4.sub(std.simd.f32x4.sub(iz, std.simd.f32x4.abs(x)), std.simd.f32x4.abs(y))
+        let t = std.simd.f32x4.min(z, zero)
+        let x_adj = std.simd.f32x4.select(x >= zero, std.simd.f32x4.add(x, t), std.simd.f32x4.sub(x, t))
+        let y_adj = std.simd.f32x4.select(y >= zero, std.simd.f32x4.add(y, t), std.simd.f32x4.sub(y, t))
+        let len_sq = std.simd.f32x4.add(
+            std.simd.f32x4.add(std.simd.f32x4.mul(x_adj, x_adj), std.simd.f32x4.mul(y_adj, y_adj)),
+            std.simd.f32x4.mul(z, z),
+        )
+        let l = std.simd.f32x4.sqrt(len_sq)
+        std.simd.f32x4.store_slice(l, mut len_arr, 0)
+        if len_arr[0] == 0.0f32 || len_arr[1] == 0.0f32 || len_arr[2] == 0.0f32 || len_arr[3] == 0.0f32 {
+            decode_filter_oct_scalar_range(mut data, i, count, 4)?
+            return
+        }
+        let s = std.simd.f32x4.div(max_v, l)
+        std.simd.f32x4.store_slice(std.simd.f32x4.mul(x_adj, s), mut out_x, 0)
+        std.simd.f32x4.store_slice(std.simd.f32x4.mul(y_adj, s), mut out_y, 0)
+        std.simd.f32x4.store_slice(std.simd.f32x4.mul(z, s), mut out_z, 0)
+
+        data[off] = (round_signed_clamp_f32(out_x[0], 127) & 0xff).to_u8()
+        data[off + 1] = (round_signed_clamp_f32(out_y[0], 127) & 0xff).to_u8()
+        data[off + 2] = (round_signed_clamp_f32(out_z[0], 127) & 0xff).to_u8()
+        data[off + 4] = (round_signed_clamp_f32(out_x[1], 127) & 0xff).to_u8()
+        data[off + 5] = (round_signed_clamp_f32(out_y[1], 127) & 0xff).to_u8()
+        data[off + 6] = (round_signed_clamp_f32(out_z[1], 127) & 0xff).to_u8()
+        data[off + 8] = (round_signed_clamp_f32(out_x[2], 127) & 0xff).to_u8()
+        data[off + 9] = (round_signed_clamp_f32(out_y[2], 127) & 0xff).to_u8()
+        data[off + 10] = (round_signed_clamp_f32(out_z[2], 127) & 0xff).to_u8()
+        data[off + 12] = (round_signed_clamp_f32(out_x[3], 127) & 0xff).to_u8()
+        data[off + 13] = (round_signed_clamp_f32(out_y[3], 127) & 0xff).to_u8()
+        data[off + 14] = (round_signed_clamp_f32(out_z[3], 127) & 0xff).to_u8()
+        i += 4
+    }
+    if i < count {
+        decode_filter_oct_scalar_range(mut data, i, count, 4)?
+    }
+}
+
+priv fn decode_filter_oct16_simd(mut data: [u8], count: u64) fails { Error } {
+    let max_v = std.simd.f32x4.splat(32767.0f32)
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let out_x: [f32; 4] = [0.0f32; 4]
+    let out_y: [f32; 4] = [0.0f32; 4]
+    let out_z: [f32; 4] = [0.0f32; 4]
+    let len_arr: [f32; 4] = [0.0f32; 4]
+
+    let i: u64 = 0
+    while i + 4 <= count {
+        let off = i * 8
+        let iz0 = std.bytes.load_i16_le(data, off + 4).to_i32()
+        let iz1 = std.bytes.load_i16_le(data, off + 12).to_i32()
+        let iz2 = std.bytes.load_i16_le(data, off + 20).to_i32()
+        let iz3 = std.bytes.load_i16_le(data, off + 28).to_i32()
+        if iz0 <= 0 || iz1 <= 0 || iz2 <= 0 || iz3 <= 0 {
+            decode_filter_oct_scalar_range(mut data, i, count, 8)?
+            return
+        }
+        let x = std.simd.f32x4.from_array([
+            std.bytes.load_i16_le(data, off).to_f32(),
+            std.bytes.load_i16_le(data, off + 8).to_f32(),
+            std.bytes.load_i16_le(data, off + 16).to_f32(),
+            std.bytes.load_i16_le(data, off + 24).to_f32(),
+        ])
+        let y = std.simd.f32x4.from_array([
+            std.bytes.load_i16_le(data, off + 2).to_f32(),
+            std.bytes.load_i16_le(data, off + 10).to_f32(),
+            std.bytes.load_i16_le(data, off + 18).to_f32(),
+            std.bytes.load_i16_le(data, off + 26).to_f32(),
+        ])
+        let iz = std.simd.f32x4.from_array([iz0.to_f32(), iz1.to_f32(), iz2.to_f32(), iz3.to_f32()])
+        let z = std.simd.f32x4.sub(std.simd.f32x4.sub(iz, std.simd.f32x4.abs(x)), std.simd.f32x4.abs(y))
+        let t = std.simd.f32x4.min(z, zero)
+        let x_adj = std.simd.f32x4.select(x >= zero, std.simd.f32x4.add(x, t), std.simd.f32x4.sub(x, t))
+        let y_adj = std.simd.f32x4.select(y >= zero, std.simd.f32x4.add(y, t), std.simd.f32x4.sub(y, t))
+        let len_sq = std.simd.f32x4.add(
+            std.simd.f32x4.add(std.simd.f32x4.mul(x_adj, x_adj), std.simd.f32x4.mul(y_adj, y_adj)),
+            std.simd.f32x4.mul(z, z),
+        )
+        let l = std.simd.f32x4.sqrt(len_sq)
+        std.simd.f32x4.store_slice(l, mut len_arr, 0)
+        if len_arr[0] == 0.0f32 || len_arr[1] == 0.0f32 || len_arr[2] == 0.0f32 || len_arr[3] == 0.0f32 {
+            decode_filter_oct_scalar_range(mut data, i, count, 8)?
+            return
+        }
+        let s = std.simd.f32x4.div(max_v, l)
+        std.simd.f32x4.store_slice(std.simd.f32x4.mul(x_adj, s), mut out_x, 0)
+        std.simd.f32x4.store_slice(std.simd.f32x4.mul(y_adj, s), mut out_y, 0)
+        std.simd.f32x4.store_slice(std.simd.f32x4.mul(z, s), mut out_z, 0)
+
+        for lane in 0..4u64 {
+            let loff = off + lane * 8
+            write_i16_le(mut data, loff, round_signed_clamp_f32(out_x[lane], 32767))
+            write_i16_le(mut data, loff + 2, round_signed_clamp_f32(out_y[lane], 32767))
+            write_i16_le(mut data, loff + 4, round_signed_clamp_f32(out_z[lane], 32767))
+        }
+        i += 4
+    }
+    if i < count {
+        decode_filter_oct_scalar_range(mut data, i, count, 8)?
+    }
+}
+
+priv fn decode_filter_oct_simd(mut data: [u8], count: u64, stride: u64) fails { Error } {
+    if stride == 4 {
+        decode_filter_oct8_simd(mut data, count)?
+    } else {
+        decode_filter_oct16_simd(mut data, count)?
+    }
+}

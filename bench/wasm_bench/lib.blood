@@ -1,0 +1,15 @@
+namespace meshopt_wasm_bench
+
+@export("wasm_decode_into")
+pub fn wasm_decode_into(src: [u8], count: u64, stride: u64, mode: u32, mut dst: [u8]) -> u32 {
+    let m = match mode {
+        0 => meshopt.Mode.Attributes,
+        1 => meshopt.Mode.Triangles,
+        2 => meshopt.Mode.Indices,
+        _ => return 2,
+    }
+    meshopt.decode_buffer_into(src, count, stride, m, .None, mut dst) catch {
+        meshopt.Error { .. } => return 1,
+    }
+    0
+}

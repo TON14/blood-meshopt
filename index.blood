@@ -20,16 +20,19 @@ pub fn decode_index_version(src: [u8]) -> u8 fails { Error } {
     version
 }
 
+@inline
 @overflow(wrap)
 priv fn add_wrap_u32(a: u32, b: u32) -> u32 {
     a + b
 }
 
+@inline
 @overflow(wrap)
 priv fn unzigzag_u32(v: u32) -> u32 {
     if (v & 1u32) != 0u32 { ~(v >> 1) } else { v >> 1 }
 }
 
+@inline
 priv fn write_index(mut dst: [u8], out_pos: u64, index_size: u64, value: u32) {
     if index_size == 2 {
         dst[out_pos] = (value & 0xffu32).to_u8()
@@ -42,6 +45,7 @@ priv fn write_index(mut dst: [u8], out_pos: u64, index_size: u64, value: u32) {
     }
 }
 
+@inline
 priv fn decode_vbyte_u32(src: [u8], pos: u64, limit: u64) -> (u32, u64) fails { Error } {
     if pos >= limit {
         fail Error.new(.Truncated, "truncated varint in index stream", pos)
@@ -71,11 +75,13 @@ priv fn decode_vbyte_u32(src: [u8], pos: u64, limit: u64) -> (u32, u64) fails { 
     fail Error.new(.InvalidData, "varint exceeds 5 bytes", cur)
 }
 
+@inline
 priv fn decode_tri_index(src: [u8], pos: u64, limit: u64, last: u32) -> (u32, u64) fails { Error } {
     let (v, next_pos) = decode_vbyte_u32(src, pos, limit)?
     (add_wrap_u32(last, unzigzag_u32(v)), next_pos)
 }
 
+@inline
 @overflow(wrap)
 priv fn push_edge_fifo(mut fifo_a: [u32], mut fifo_b: [u32], a: u32, b: u32, offset: u64) -> u64 {
     fifo_a[offset] = a
@@ -83,6 +89,7 @@ priv fn push_edge_fifo(mut fifo_a: [u32], mut fifo_b: [u32], a: u32, b: u32, off
     (offset + 1) & 15u64
 }
 
+@inline
 @overflow(wrap)
 priv fn push_vertex_fifo(mut fifo: [u32], v: u32, offset: u64, cond: u64) -> u64 {
     fifo[offset] = v

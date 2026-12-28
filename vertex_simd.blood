@@ -1,0 +1,268 @@
+// Kernel: decode_bytes_group_simd, decode_deltas_ch0_simd, and decode_deltas_ch1_simd use std.simd.u8x16 and std.simd.i16x8 (swizzle/alignr/bitmask/wrapping_add) for branchless 16-byte unpacking and prefix sums.
+// Reference: vertex.blood#decode_deltas_ch0_scalar
+// Test: meshopt_tests.blood#SIMD vertex decode matches scalar reference across all modes and strides
+namespace meshopt
+
+priv const SIMD_ZERO_U8: [u8; 16] = [0u8; 16]
+priv const SIMD_NIB_HI_IDX: [u8; 16] = [0u8, 255u8, 1u8, 255u8, 2u8, 255u8, 3u8, 255u8, 4u8, 255u8, 5u8, 255u8, 6u8, 255u8, 7u8, 255u8]
+priv const SIMD_NIB_LO_IDX: [u8; 16] = [255u8, 0u8, 255u8, 1u8, 255u8, 2u8, 255u8, 3u8, 255u8, 4u8, 255u8, 5u8, 255u8, 6u8, 255u8, 7u8]
+priv const SIMD_2B_0_IDX: [u8; 16] = [0u8, 255u8, 255u8, 255u8, 1u8, 255u8, 255u8, 255u8, 2u8, 255u8, 255u8, 255u8, 3u8, 255u8, 255u8, 255u8]
+priv const SIMD_2B_1_IDX: [u8; 16] = [255u8, 0u8, 255u8, 255u8, 255u8, 1u8, 255u8, 255u8, 255u8, 2u8, 255u8, 255u8, 255u8, 3u8, 255u8, 255u8]
+priv const SIMD_2B_2_IDX: [u8; 16] = [255u8, 255u8, 0u8, 255u8, 255u8, 255u8, 1u8, 255u8, 255u8, 255u8, 2u8, 255u8, 255u8, 255u8, 3u8, 255u8]
+priv const SIMD_2B_3_IDX: [u8; 16] = [255u8, 255u8, 255u8, 0u8, 255u8, 255u8, 255u8, 1u8, 255u8, 255u8, 255u8, 2u8, 255u8, 255u8, 255u8, 3u8]
+priv const SIMD_INTER_LO_0: [u8; 16] = [0u8, 255u8, 1u8, 255u8, 2u8, 255u8, 3u8, 255u8, 4u8, 255u8, 5u8, 255u8, 6u8, 255u8, 7u8, 255u8]
+priv const SIMD_INTER_HI_0: [u8; 16] = [255u8, 0u8, 255u8, 1u8, 255u8, 2u8, 255u8, 3u8, 255u8, 4u8, 255u8, 5u8, 255u8, 6u8, 255u8, 7u8]
+priv const SIMD_INTER_LO_1: [u8; 16] = [8u8, 255u8, 9u8, 255u8, 10u8, 255u8, 11u8, 255u8, 12u8, 255u8, 13u8, 255u8, 14u8, 255u8, 15u8, 255u8]
+priv const SIMD_INTER_HI_1: [u8; 16] = [255u8, 8u8, 255u8, 9u8, 255u8, 10u8, 255u8, 11u8, 255u8, 12u8, 255u8, 13u8, 255u8, 14u8, 255u8, 15u8]
+
+@inline
+priv fn simd_prefix_sum_u8x16(u: simd<u8, 16>) -> simd<u8, 16> {
+    let z = std.simd.u8x16.splat(0u8)
+    let p1 = std.simd.u8x16.wrapping_add(u, std.simd.u8x16.alignr(z, u, 15))
+    let p2 = std.simd.u8x16.wrapping_add(p1, std.simd.u8x16.alignr(z, p1, 14))
+    let p4 = std.simd.u8x16.wrapping_add(p2, std.simd.u8x16.alignr(z, p2, 12))
+    std.simd.u8x16.wrapping_add(p4, std.simd.u8x16.alignr(z, p4, 8))
+}
+
+@inline
+priv fn simd_unzigzag_u8x16(v: simd<u8, 16>) -> simd<u8, 16> {
+    let odd = v & std.simd.u8x16.splat(1u8)
+    let shifted = v >> 1u8
+    let neg = std.simd.u8x16.wrapping_sub(std.simd.u8x16.splat(0u8), odd)
+    shifted ^ neg
+}
+
+@inline
+priv fn simd_patch_sentinels(src: [u8], var_pos_in: u64, data_limit: u64, mask_in: u32, mut out: [u8], out_base: u64, err_msg: str) -> u64 fails { Error } {
+    let n_esc = std.u32.popcount(mask_in).to_u64()
+    if data_limit - var_pos_in < n_esc {
+        fail Error.new(.Truncated, err_msg, var_pos_in)
+    }
+    let var_pos = var_pos_in
+    let mask = mask_in
+    while mask != 0u32 {
+        let bit = std.u32.trailing_zeros(mask).to_u64()
+        out[out_base + bit] = src[var_pos]
+        var_pos += 1
+        mask = mask & (mask - 1u32)
+    }
+    var_pos
+}
+
+@inline
+priv fn decode_bytes_group_simd(src: [u8], pos: u64, data_limit: u64, bits: u8, mut out: [u8], out_base: u64) -> u64 fails { Error } {
+    if bits == 0u8 {
+        std.simd.u8x16.store(std.simd.u8x16.splat(0u8), mut out, out_base)
+        return pos
+    }
+    if bits == 8u8 {
+        if data_limit - pos < BYTE_GROUP_SIZE {
+            fail Error.new(.Truncated, "truncated 8-bit vertex delta group", pos)
+        }
+        let v = std.simd.u8x16.load(src, pos)
+        std.simd.u8x16.store(v, mut out, out_base)
+        return pos + BYTE_GROUP_SIZE
+    }
+    if bits == 1u8 {
+        if data_limit - pos < 2 {
+            fail Error.new(.Truncated, "truncated 1-bit vertex delta group", pos)
+        }
+        let mask = std.bytes.load_u16_le(src, pos).to_u32()
+        std.simd.u8x16.store(std.simd.u8x16.splat(0u8), mut out, out_base)
+        if mask == 0u32 {
+            return pos + 2
+        }
+        return simd_patch_sentinels(src, pos + 2, data_limit, mask, mut out, out_base, "truncated 1-bit vertex sentinel byte")?
+    }
+    if bits == 2u8 {
+        if data_limit - pos < 4 {
+            fail Error.new(.Truncated, "truncated 2-bit vertex delta group", pos)
+        }
+        let raw = std.simd.u8x16.load_tail(src, pos, 0u8)
+        let s0 = std.simd.u8x16.swizzle(raw >> 6u8, std.simd.u8x16.from_array(SIMD_2B_0_IDX))
+        let s1 = std.simd.u8x16.swizzle((raw >> 4u8) & std.simd.u8x16.splat(3u8), std.simd.u8x16.from_array(SIMD_2B_1_IDX))
+        let s2 = std.simd.u8x16.swizzle((raw >> 2u8) & std.simd.u8x16.splat(3u8), std.simd.u8x16.from_array(SIMD_2B_2_IDX))
+        let s3 = std.simd.u8x16.swizzle(raw & std.simd.u8x16.splat(3u8), std.simd.u8x16.from_array(SIMD_2B_3_IDX))
+        let vals = s0 | s1 | s2 | s3
+        std.simd.u8x16.store(vals, mut out, out_base)
+        let mask = std.simd.boolx16.bitmask(std.simd.u8x16.in_range(vals, 3u8, 3u8))
+        if mask == 0u32 {
+            return pos + 4
+        }
+        return simd_patch_sentinels(src, pos + 4, data_limit, mask, mut out, out_base, "truncated 2-bit vertex sentinel byte")?
+    }
+    // bits == 4
+    if data_limit - pos < 8 {
+        fail Error.new(.Truncated, "truncated 4-bit vertex delta group", pos)
+    }
+    let raw = std.simd.u8x16.load_tail(src, pos, 0u8)
+    let hi = std.simd.u8x16.swizzle(raw >> 4u8, std.simd.u8x16.from_array(SIMD_NIB_HI_IDX))
+    let lo = std.simd.u8x16.swizzle(raw & std.simd.u8x16.splat(15u8), std.simd.u8x16.from_array(SIMD_NIB_LO_IDX))
+    let vals = hi | lo
+    std.simd.u8x16.store(vals, mut out, out_base)
+    let mask = std.simd.boolx16.bitmask(std.simd.u8x16.in_range(vals, 15u8, 15u8))
+    if mask == 0u32 {
+        return pos + 8
+    }
+    simd_patch_sentinels(src, pos + 8, data_limit, mask, mut out, out_base, "truncated 4-bit vertex sentinel byte")?
+}
+
+@inline
+priv fn write_u32_le_fast(mut dst: [u8], at: u64, v: u32) {
+    dst[at] = (v & 0xffu32).to_u8()
+    dst[at + 1] = ((v >> 8) & 0xffu32).to_u8()
+    dst[at + 2] = ((v >> 16) & 0xffu32).to_u8()
+    dst[at + 3] = ((v >> 24) & 0xffu32).to_u8()
+}
+
+@inline(never)
+priv fn decode_deltas_ch0_simd(
+    planes: [u8],
+    plane_stride: u64,
+    block_count: u64,
+    vertex_size: u64,
+    last_vertex: [u8],
+    k: u64,
+    mut dst: [u8],
+    dst_base: u64,
+) {
+    let p0 = last_vertex[k]
+    let p1 = last_vertex[k + 1]
+    let p2 = last_vertex[k + 2]
+    let p3 = last_vertex[k + 3]
+    let pb0 = 0u64
+    let pb1 = plane_stride
+    let pb2 = 2u64 * plane_stride
+    let pb3 = 3u64 * plane_stride
+
+    let tmp0: [u8; 16] = SIMD_ZERO_U8
+    let tmp1: [u8; 16] = SIMD_ZERO_U8
+    let tmp2: [u8; 16] = SIMD_ZERO_U8
+    let tmp3: [u8; 16] = SIMD_ZERO_U8
+
+    let base: u64 = 0
+    while base < block_count {
+        let r0 = std.simd.u8x16.wrapping_add(
+            simd_prefix_sum_u8x16(simd_unzigzag_u8x16(std.simd.u8x16.load(planes, pb0 + base))),
+            std.simd.u8x16.splat(p0),
+        )
+        let r1 = std.simd.u8x16.wrapping_add(
+            simd_prefix_sum_u8x16(simd_unzigzag_u8x16(std.simd.u8x16.load(planes, pb1 + base))),
+            std.simd.u8x16.splat(p1),
+        )
+        let r2 = std.simd.u8x16.wrapping_add(
+            simd_prefix_sum_u8x16(simd_unzigzag_u8x16(std.simd.u8x16.load(planes, pb2 + base))),
+            std.simd.u8x16.splat(p2),
+        )
+        let r3 = std.simd.u8x16.wrapping_add(
+            simd_prefix_sum_u8x16(simd_unzigzag_u8x16(std.simd.u8x16.load(planes, pb3 + base))),
+            std.simd.u8x16.splat(p3),
+        )
+        p0 = std.simd.u8x16.lane(r0, 15)
+        p1 = std.simd.u8x16.lane(r1, 15)
+        p2 = std.simd.u8x16.lane(r2, 15)
+        p3 = std.simd.u8x16.lane(r3, 15)
+
+        std.simd.u8x16.store(r0, mut tmp0, 0)
+        std.simd.u8x16.store(r1, mut tmp1, 0)
+        std.simd.u8x16.store(r2, mut tmp2, 0)
+        std.simd.u8x16.store(r3, mut tmp3, 0)
+
+        let rem = block_count - base
+        let n = if rem < 16 { rem } else { 16 }
+        let voff = dst_base + k + base * vertex_size
+        for i in 0..n {
+            let w = tmp0[i].to_u32()
+                | (tmp1[i].to_u32() << 8)
+                | (tmp2[i].to_u32() << 16)
+                | (tmp3[i].to_u32() << 24)
+            write_u32_le_fast(mut dst, voff, w)
+            voff += vertex_size
+        }
+        base += 16
+    }
+}
+
+@inline
+priv fn simd_prefix_sum_i16x8(u_bytes: simd<u8, 16>) -> simd<i16, 8> {
+    let z = std.simd.u8x16.splat(0u8)
+    let tmp: [u8; 16] = SIMD_ZERO_U8
+    let sbuf: [u8; 16] = SIMD_ZERO_U8
+
+    std.simd.u8x16.store(u_bytes, mut tmp, 0)
+    std.simd.u8x16.store(std.simd.u8x16.alignr(z, u_bytes, 14), mut sbuf, 0)
+    let a = std.simd.i16x8.wrapping_add(std.simd.i16x8.load(tmp, 0), std.simd.i16x8.load(sbuf, 0))
+
+    std.simd.i16x8.store(a, mut tmp, 0)
+    std.simd.u8x16.store(std.simd.u8x16.alignr(z, std.simd.u8x16.load(tmp, 0), 12), mut sbuf, 0)
+    let b = std.simd.i16x8.wrapping_add(a, std.simd.i16x8.load(sbuf, 0))
+
+    std.simd.i16x8.store(b, mut tmp, 0)
+    std.simd.u8x16.store(std.simd.u8x16.alignr(z, std.simd.u8x16.load(tmp, 0), 8), mut sbuf, 0)
+    std.simd.i16x8.wrapping_add(b, std.simd.i16x8.load(sbuf, 0))
+}
+
+@inline(never)
+priv fn decode_deltas_ch1_simd(
+    planes: [u8],
+    plane_stride: u64,
+    block_count: u64,
+    vertex_size: u64,
+    last_vertex: [u8],
+    k: u64,
+    mut dst: [u8],
+    dst_base: u64,
+) {
+    let il0 = std.simd.u8x16.from_array(SIMD_INTER_LO_0)
+    let ih0 = std.simd.u8x16.from_array(SIMD_INTER_HI_0)
+    let il1 = std.simd.u8x16.from_array(SIMD_INTER_LO_1)
+    let ih1 = std.simd.u8x16.from_array(SIMD_INTER_HI_1)
+    let one = std.simd.u8x16.splat(1u8)
+    let zero = std.simd.u8x16.splat(0u8)
+    let out_buf: [u8; 16] = SIMD_ZERO_U8
+
+    for pair in 0..2u64 {
+        let j = pair * 2
+        let p = std.bytes.load_i16_le(last_vertex, k + j)
+        let pb0 = j * plane_stride
+        let pb1 = (j + 1) * plane_stride
+        let base: u64 = 0
+        while base < block_count {
+            let lo = std.simd.u8x16.load(planes, pb0 + base)
+            let hi = std.simd.u8x16.load(planes, pb1 + base)
+            // Unzigzag 16 packed u16 deltas across separate lo/hi byte planes.
+            let neg = std.simd.u8x16.wrapping_sub(zero, lo & one)
+            let u_lo = ((lo >> 1u8) | ((hi & one) << 7u8)) ^ neg
+            let u_hi = (hi >> 1u8) ^ neg
+
+            // Lower 8 u16 values
+            let inter0 = std.simd.u8x16.swizzle(u_lo, il0) | std.simd.u8x16.swizzle(u_hi, ih0)
+            let r0 = std.simd.i16x8.wrapping_add(simd_prefix_sum_i16x8(inter0), std.simd.i16x8.splat(p))
+            p = std.simd.i16x8.lane(r0, 7)
+            std.simd.i16x8.store(r0, mut out_buf, 0)
+            let rem0 = block_count - base
+            let n0 = if rem0 < 8 { rem0 } else { 8 }
+            let voff = dst_base + k + j + base * vertex_size
+            for i in 0..n0 {
+                dst[voff] = out_buf[i * 2]
+                dst[voff + 1] = out_buf[i * 2 + 1]
+                voff += vertex_size
+            }
+
+            if base + 8 < block_count {
+                let inter1 = std.simd.u8x16.swizzle(u_lo, il1) | std.simd.u8x16.swizzle(u_hi, ih1)
+                let r1 = std.simd.i16x8.wrapping_add(simd_prefix_sum_i16x8(inter1), std.simd.i16x8.splat(p))
+                p = std.simd.i16x8.lane(r1, 7)
+                std.simd.i16x8.store(r1, mut out_buf, 0)
+                let rem1 = block_count - (base + 8)
+                let n1 = if rem1 < 8 { rem1 } else { 8 }
+                for i in 0..n1 {
+                    dst[voff] = out_buf[i * 2]
+                    dst[voff + 1] = out_buf[i * 2 + 1]
+                    voff += vertex_size
+                }
+            }
+            base += 16
+        }
+    }
+}

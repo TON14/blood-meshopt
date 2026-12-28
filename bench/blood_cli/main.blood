@@ -1,0 +1,67 @@
+namespace meshopt_bench_cli
+
+fn parse_u64_arg(s: str) -> u64 fails { std.Malformed, std.Overflow } {
+    std.num.parse_u64(s)?
+}
+
+fn bench_sort(mut xs: Vec<u64>) {
+    xs.sort()
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 7 {
+            std.sys.Stdio.eprintln("usage: meshopt_bench_cli <mode> <count> <stride> <in> <out> <warmup> <iters>")
+            return 2
+        }
+        let mode_s = args[0]
+        let count = parse_u64_arg(args[1])?
+        let stride = parse_u64_arg(args[2])?
+        let in_path = args[3]
+        let out_path = args[4]
+        let warmup = parse_u64_arg(args[5])?
+        let iters = parse_u64_arg(args[6])?
+
+        let src = std.sys.Fs.read(in_path)?
+        let total = count * stride
+        let dst = std.bytes.Bytes.zeroed(total).into_vec()
+        let is_oct = mode_s == "FILTER_OCT"
+        let mode = if is_oct { meshopt.Mode.Attributes } else { meshopt.parse_mode(mode_s) catch { meshopt.Error { .. } => return 2 } }
+
+        for _w in 0..warmup {
+            if is_oct {
+                let _ = std.slice.copy_bytes(mut dst.view_of_mut(), src.view_of())
+                meshopt.decode_filter_oct(mut dst.view_of_mut(), count, stride) catch { meshopt.Error { .. } => return 1 }
+            } else {
+                meshopt.decode_buffer_into(src.view_of(), count, stride, mode, .None, mut dst.view_of_mut()) catch { meshopt.Error { .. } => return 1 }
+            }
+        }
+
+        let times_ns: Vec<u64> = Vec.with_capacity<u64>(iters)
+        let sink: u64 = 0
+        for _i in 0..iters {
+            let t0 = std.perf.now_ns()
+            if is_oct {
+                let _ = std.slice.copy_bytes(mut dst.view_of_mut(), src.view_of())
+                meshopt.decode_filter_oct(mut dst.view_of_mut(), count, stride) catch { meshopt.Error { .. } => return 1 }
+            } else {
+                meshopt.decode_buffer_into(src.view_of(), count, stride, mode, .None, mut dst.view_of_mut()) catch { meshopt.Error { .. } => return 1 }
+            }
+            let t1 = std.perf.now_ns()
+            sink = sink ^ dst[0].to_u64() ^ dst[dst.len() - 1].to_u64()
+            times_ns.push(t1 - t0)
+        }
+        let _ = sink.black_box()
+        std.sys.Fs.write(out_path, dst)?
+        bench_sort(mut times_ns)
+        let med_ns = times_ns[iters / 2]
+        let p95_idx = ((iters - 1) * 95) / 100
+        let p95_ns = times_ns[p95_idx]
+        let med_ms = med_ns.to_f64() / 1000000.0
+        let p95_ms = p95_ns.to_f64() / 1000000.0
+        let mb_s = (total.to_f64() / 1048576.0) / (med_ms / 1000.0)
+        std.sys.Stdio.write_out("{\"median_ms\":$med_ms,\"p95_ms\":$p95_ms,\"throughput_mb_s\":$mb_s,\"out_bytes\":$total}\n")?
+        0
+    }
+}

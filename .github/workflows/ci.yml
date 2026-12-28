@@ -78,9 +78,11 @@ jobs:
         run: |
           set -euo pipefail
           blood --version
+          blood pkg fetch
           blood check
           blood lint
           blood test
+          blood test --release
 
       - name: Build WASM smoke cdylib and verify zero imports
         run: |
@@ -111,6 +113,8 @@ jobs:
           )
           shutil.copytree(repo, ws / "meshopt", ignore=ignore, dirs_exist_ok=True)
           shutil.copytree(repo / "conformance" / "wasm_smoke", ws / "wasm_smoke")
+          if (repo / "package.lock").is_file():
+              shutil.copy2(repo / "package.lock", ws / "package.lock")
           (ws / "workspace.blood").write_text(
               'Workspace {\n    members: ["meshopt", "wasm_smoke"]\n}\n',
               encoding="utf-8",

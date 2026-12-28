@@ -89,6 +89,7 @@ jobs:
         run: |
           set -euo pipefail
           blood --version
+          blood pkg fetch
           python3 conformance/run.py \
             --fetch \
             --cache-dir "$RUNNER_TEMP/upstreams" \

@@ -14,6 +14,8 @@ import tempfile
 IGNORE_PATTERNS = (
     ".git",
     "conformance",
+    "bench",
+    "*_bench.blood",
     ".github",
     ".blood",
     ".blood*",
@@ -100,6 +102,9 @@ def sync_and_build_cli(repo_root: Path, cli_app_src: Path, cli_ws: Path) -> Path
 
     shutil.copytree(repo_root, meshopt_dst, ignore=shutil.ignore_patterns(*IGNORE_PATTERNS))
     shutil.copytree(cli_app_src, app_dst)
+    lock_src = repo_root / "package.lock"
+    if lock_src.is_file():
+        shutil.copy2(lock_src, cli_ws / "package.lock")
     (cli_ws / "workspace.blood").write_text(
         'Workspace {\n    members: ["meshopt", "app"]\n}\n',
         encoding="utf-8",

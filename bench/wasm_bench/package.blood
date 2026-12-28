@@ -1,0 +1,9 @@
+Package {
+    name: "meshopt_wasm_bench"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "meshopt" }
+    ]
+    caps: []
+    ffi: Ffi { symbols: ["wasm_decode_into"] }
+}

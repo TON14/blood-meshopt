@@ -39,6 +39,7 @@ pub enum Error.Kind {
     InvalidData,
 }
 
+@cold
 pub fn Error.new(kind: Error.Kind, message: str, offset: u64) -> Error {
     Error { kind, message: message.clone(), offset }
 }

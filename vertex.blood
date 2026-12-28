@@ -28,27 +28,32 @@ pub fn decode_vertex_version(src: [u8]) -> u8 fails { Error } {
     version
 }
 
+@inline
 @overflow(wrap)
 priv fn unzigzag_u8(v: u8) -> u8 {
     if (v & 1u8) != 0u8 { ~(v >> 1) } else { v >> 1 }
 }
 
+@inline
 @overflow(wrap)
 priv fn unzigzag_u16(v: u16) -> u16 {
     if (v & 1u16) != 0u16 { ~(v >> 1) } else { v >> 1 }
 }
 
+@inline
 @overflow(wrap)
 priv fn rotate_left_u32(v: u32, r: u32) -> u32 {
     let s = r & 31u32
     if s == 0u32 { v } else { (v << s) | (v >> (32u32 - s)) }
 }
 
+@inline
 @overflow(wrap)
 priv fn add_wrap_u8(a: u8, b: u8) -> u8 {
     a + b
 }
 
+@inline
 @overflow(wrap)
 priv fn add_wrap_u16(a: u16, b: u16) -> u16 {
     a + b
@@ -79,7 +84,7 @@ priv fn bit_count_for_mode(version: u8, ctrl: u8, mode: u8) -> u8 {
     }
 }
 
-priv fn decode_bytes_group(src: [u8], pos: u64, data_limit: u64, bits: u8, mut out: [u8], out_base: u64) -> u64 fails { Error } {
+priv fn decode_bytes_group_scalar(src: [u8], pos: u64, data_limit: u64, bits: u8, mut out: [u8], out_base: u64) -> u64 fails { Error } {
     if bits == 0u8 {
         for i in 0..BYTE_GROUP_SIZE {
             out[out_base + i] = 0u8
@@ -194,12 +199,12 @@ priv fn decode_bytes_plane(
         let hb = src[header_pos + g / 4]
         let mode = (hb >> ((g % 4) * 2).to_u8()) & 3u8
         let bits = bit_count_for_mode(version, ctrl, mode)
-        cur = decode_bytes_group(src, cur, data_limit, bits, mut out, plane_base + g * BYTE_GROUP_SIZE)?
+        cur = decode_bytes_group_simd(src, cur, data_limit, bits, mut out, plane_base + g * BYTE_GROUP_SIZE)?
     }
     cur
 }
 
-priv fn decode_deltas_ch0(
+priv fn decode_deltas_ch0_scalar(
     planes: [u8],
     plane_stride: u64,
     block_count: u64,
@@ -222,7 +227,7 @@ priv fn decode_deltas_ch0(
     }
 }
 
-priv fn decode_deltas_ch1(
+priv fn decode_deltas_ch1_scalar(
     planes: [u8],
     plane_stride: u64,
     block_count: u64,
@@ -384,8 +389,8 @@ pub fn decode_vertex_buffer_into(src: [u8], count: u64, stride: u64, mut dst: [u
 
             let ch = if version == 0u8 { 0u8 } else { src[channels_start + c] }
             match ch & 3u8 {
-                0u8 => decode_deltas_ch0(planes, plane_stride, block_count, stride, last_vertex, k, mut dst, dst_base),
-                1u8 => decode_deltas_ch1(planes, plane_stride, block_count, stride, last_vertex, k, mut dst, dst_base),
+                0u8 => decode_deltas_ch0_simd(planes, plane_stride, block_count, stride, last_vertex, k, mut dst, dst_base),
+                1u8 => decode_deltas_ch1_simd(planes, plane_stride, block_count, stride, last_vertex, k, mut dst, dst_base),
                 2u8 => {
                     let rot = (32u32 - (ch >> 4).to_u32()) & 31u32
                     decode_deltas_ch2(planes, plane_stride, block_count, stride, last_vertex, k, rot, mut dst, dst_base)

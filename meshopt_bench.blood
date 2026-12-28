@@ -1,0 +1,251 @@
+namespace meshopt
+
+// Standalone warm in-process benchmarks for `blood bench`.
+// Run with: `blood bench --samples 15`
+
+priv fn bench_build_vertex_v1(blocks: u64, stride: u64, ch_mode: u8) -> (Vec<u8>, u64) {
+    // Encodes `blocks * block_cap` vertices using ATTRIBUTES v1 with realistic 0/1/2/4-bit delta groups
+    // plus occasional 15/3/1 sentinel bytes. Matches zeux/meshoptimizer v1 wire format.
+    let block_cap = vertex_block_size(stride)
+    let count = blocks * block_cap
+    let ch_count = stride / 4
+    let group_count = (block_cap + 15) / 16
+    let hdr_bytes = (group_count + 3) / 4
+    let w = std.bytes.Writer.new()
+    w.push_u8(0xa1u8) // ATTRIBUTES v1
+    for blk in 0..blocks {
+        // Control bytes: ctrl 0 for every byte plane -> modes {0,1,2,4} bits
+        for _c in 0..ch_count {
+            w.push_u8(0x00u8)
+        }
+        for c in 0..ch_count {
+            for j in 0..4u64 {
+                // Group mode header: cycle 0/1/2/4-bit groups across the block
+                for hb in 0..hdr_bytes {
+                    let g0 = (blk + c + j + hb) % 4
+                    let g1 = (blk + c + j + hb + 1) % 4
+                    let g2 = (blk + c + j + hb + 2) % 4
+                    let g3 = (blk + c + j + hb + 3) % 4
+                    w.push_u8((g0 | (g1 << 2) | (g2 << 4) | (g3 << 6)).to_u8())
+                }
+                for g in 0..group_count {
+                    let mode = (blk + c + j + (g / 4) + (g % 4)) % 4
+                    if mode == 0 {
+                        // 0 bits: nothing emitted
+                    } else if mode == 1 {
+                        // 1 bit: 2 bitmap bytes + 1 sentinel byte
+                        w.push_u8(0x04u8)
+                        w.push_u8(0x00u8)
+                        w.push_u8((0x11u64 + (blk + g) % 13).to_u8())
+                    } else if mode == 2 {
+                        // 2 bit: 4 bytes + 1 sentinel byte (lane 0 = 3)
+                        w.push_u8(0xd9u8) // 11_01_10_01
+                        w.push_u8(0x64u8) // 01_10_01_00
+                        w.push_u8(0x92u8) // 10_01_00_10
+                        w.push_u8(0x49u8) // 01_00_10_01
+                        w.push_u8((0x23u64 + (blk + g) % 17).to_u8())
+                    } else {
+                        // 4 bit: 8 bytes + 1 sentinel nibble (first hi = 15)
+                        w.push_u8(0xf3u8)
+                        w.push_u8(0x24u8)
+                        w.push_u8(0x56u8)
+                        w.push_u8(0x78u8)
+                        w.push_u8(0x12u8)
+                        w.push_u8(0x34u8)
+                        w.push_u8(0x56u8)
+                        w.push_u8(0x78u8)
+                        w.push_u8((0x37u64 + (blk + g) % 29).to_u8())
+                    }
+                }
+            }
+        }
+    }
+    // Tail: baseline vertex + channel modes (pad to >= 24 bytes)
+    let tail_size = stride + ch_count
+    let tail_pad = if tail_size < 24 { 24 } else { tail_size }
+    for _p in 0..(tail_pad - tail_size) {
+        w.push_u8(0u8)
+    }
+    for i in 0..stride {
+        w.push_u8((i * 7 + 3).to_u8())
+    }
+    for _c in 0..ch_count {
+        w.push_u8(ch_mode)
+    }
+    (w.into_vec(), count)
+}
+
+priv fn bench_build_vertex_v1_4bit_clean(blocks: u64, stride: u64, ch_mode: u8) -> (Vec<u8>, u64) {
+    // Realistic smooth quantized mesh stream where most 4-bit groups have 0 sentinel escapes.
+    let block_cap = vertex_block_size(stride)
+    let count = blocks * block_cap
+    let ch_count = stride / 4
+    let group_count = (block_cap + 15) / 16
+    let hdr_bytes = (group_count + 3) / 4
+    let w = std.bytes.Writer.new()
+    w.push_u8(0xa1u8)
+    for blk in 0..blocks {
+        for _c in 0..ch_count {
+            w.push_u8(0x00u8)
+        }
+        for c in 0..ch_count {
+            for j in 0..4u64 {
+                for _hb in 0..hdr_bytes {
+                    w.push_u8(0xffu8) // all 4-bit groups
+                }
+                for g in 0..group_count {
+                    let s = ((blk + c + j + g) % 11).to_u8()
+                    w.push_u8((s << 4) | 0x03u8)
+                    w.push_u8(0x12u8)
+                    w.push_u8(0x34u8)
+                    w.push_u8(0x56u8)
+                    w.push_u8(0x78u8)
+                    w.push_u8(0x21u8)
+                    w.push_u8(0x43u8)
+                    w.push_u8(0x65u8)
+                }
+            }
+        }
+    }
+    let tail_size = stride + ch_count
+    let tail_pad = if tail_size < 24 { 24 } else { tail_size }
+    for _p in 0..(tail_pad - tail_size) {
+        w.push_u8(0u8)
+    }
+    for i in 0..stride {
+        w.push_u8((i * 5 + 1).to_u8())
+    }
+    for _c in 0..ch_count {
+        w.push_u8(ch_mode)
+    }
+    (w.into_vec(), count)
+}
+
+priv fn bench_build_oct_buf(count: u64, stride: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.zeroed(count * stride).into_vec()
+    let dst = out.view_of_mut()
+    for i in 0..count {
+        let off = i * stride
+        let x = ((i * 13) % 120).to_i32() - 60
+        let y = ((i * 7) % 120).to_i32() - 60
+        if stride == 4 {
+            dst[off] = (x & 0xff).to_u8()
+            dst[off + 1] = (y & 0xff).to_u8()
+            dst[off + 2] = 127u8
+            dst[off + 3] = 1u8
+        } else {
+            let x16 = x * 200
+            let y16 = y * 200
+            dst[off] = (x16 & 0xff).to_u8()
+            dst[off + 1] = ((x16 >> 8) & 0xff).to_u8()
+            dst[off + 2] = (y16 & 0xff).to_u8()
+            dst[off + 3] = ((y16 >> 8) & 0xff).to_u8()
+            dst[off + 4] = 0xffu8
+            dst[off + 5] = 0x7fu8
+            dst[off + 6] = 0x01u8
+            dst[off + 7] = 0x00u8
+        }
+    }
+    out
+}
+
+priv fn bench_build_exp_buf(count: u64, stride: u64) -> Vec<u8> {
+    let words = count * (stride / 4)
+    let out = std.bytes.Bytes.zeroed(words * 4).into_vec()
+    let dst = out.view_of_mut()
+    for i in 0..words {
+        let off = i * 4
+        let m = ((i * 97) % 100000).to_u32()
+        let e = (((i % 40).to_i32() - 20) & 0xff).to_u32()
+        let v = m | (e << 24)
+        dst[off] = (v & 0xffu32).to_u8()
+        dst[off + 1] = ((v >> 8) & 0xffu32).to_u8()
+        dst[off + 2] = ((v >> 16) & 0xffu32).to_u8()
+        dst[off + 3] = ((v >> 24) & 0xffu32).to_u8()
+    }
+    out
+}
+
+pub fn bench_vertex_ch0_mixed_200k(mut b: std.perf.Bencher) -> u64 {
+    let stride = 20u64
+    let (src, count) = bench_build_vertex_v1(782, stride, 0u8) // ~200k verts
+    let dst = std.bytes.Bytes.zeroed(count * stride).into_vec()
+    b.set_bytes_per_iter(count * stride)
+    let chk = 0u64
+    while b.step() {
+        decode_vertex_buffer_into(src.view_of(), count, stride, mut dst.view_of_mut()) catch { Error { .. } => return 0 }
+        chk = dst[0].to_u64() ^ (dst[dst.len() / 2].to_u64() << 8) ^ (dst[dst.len() - 1].to_u64() << 16)
+    }
+    chk.black_box()
+}
+
+pub fn bench_vertex_ch0_4bit_200k(mut b: std.perf.Bencher) -> u64 {
+    let stride = 20u64
+    let (src, count) = bench_build_vertex_v1_4bit_clean(782, stride, 0u8)
+    let dst = std.bytes.Bytes.zeroed(count * stride).into_vec()
+    b.set_bytes_per_iter(count * stride)
+    let chk = 0u64
+    while b.step() {
+        decode_vertex_buffer_into(src.view_of(), count, stride, mut dst.view_of_mut()) catch { Error { .. } => return 0 }
+        chk = dst[0].to_u64() ^ (dst[dst.len() / 2].to_u64() << 8) ^ (dst[dst.len() - 1].to_u64() << 16)
+    }
+    chk.black_box()
+}
+
+pub fn bench_vertex_ch1_mixed_200k(mut b: std.perf.Bencher) -> u64 {
+    let stride = 20u64
+    let (src, count) = bench_build_vertex_v1(782, stride, 1u8)
+    let dst = std.bytes.Bytes.zeroed(count * stride).into_vec()
+    b.set_bytes_per_iter(count * stride)
+    let chk = 0u64
+    while b.step() {
+        decode_vertex_buffer_into(src.view_of(), count, stride, mut dst.view_of_mut()) catch { Error { .. } => return 0 }
+        chk = dst[0].to_u64() ^ (dst[dst.len() / 2].to_u64() << 8) ^ (dst[dst.len() - 1].to_u64() << 16)
+    }
+    chk.black_box()
+}
+
+pub fn bench_filter_oct8_200k(mut b: std.perf.Bencher) -> u64 {
+    let count = 200000u64
+    let stride = 4u64
+    let orig = bench_build_oct_buf(count, stride)
+    let work = orig.clone()
+    b.set_bytes_per_iter(count * stride)
+    let chk = 0u64
+    while b.step() {
+        let _ = std.slice.copy_bytes(mut work.view_of_mut(), orig.view_of())
+        decode_filter_oct(mut work.view_of_mut(), count, stride) catch { Error { .. } => return 0 }
+        chk = work[0].to_u64() ^ (work[work.len() / 2].to_u64() << 8) ^ (work[work.len() - 1].to_u64() << 16)
+    }
+    chk.black_box()
+}
+
+pub fn bench_filter_oct16_200k(mut b: std.perf.Bencher) -> u64 {
+    let count = 200000u64
+    let stride = 8u64
+    let orig = bench_build_oct_buf(count, stride)
+    let work = orig.clone()
+    b.set_bytes_per_iter(count * stride)
+    let chk = 0u64
+    while b.step() {
+        let _ = std.slice.copy_bytes(mut work.view_of_mut(), orig.view_of())
+        decode_filter_oct(mut work.view_of_mut(), count, stride) catch { Error { .. } => return 0 }
+        chk = work[0].to_u64() ^ (work[work.len() / 2].to_u64() << 8) ^ (work[work.len() - 1].to_u64() << 16)
+    }
+    chk.black_box()
+}
+
+pub fn bench_filter_exp_200k(mut b: std.perf.Bencher) -> u64 {
+    let count = 200000u64
+    let stride = 16u64
+    let orig = bench_build_exp_buf(count, stride)
+    let work = orig.clone()
+    b.set_bytes_per_iter(count * stride)
+    let chk = 0u64
+    while b.step() {
+        let _ = std.slice.copy_bytes(mut work.view_of_mut(), orig.view_of())
+        decode_filter_exp(mut work.view_of_mut(), count, stride) catch { Error { .. } => return 0 }
+        chk = work[0].to_u64() ^ (work[work.len() / 2].to_u64() << 8) ^ (work[work.len() - 1].to_u64() << 16)
+    }
+    chk.black_box()
+}

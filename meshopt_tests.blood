@@ -399,3 +399,183 @@ test "sequence v0 wraparound, stride-4 triangles, and decode_buffer with filter"
     let out_exp = decode_buffer(v_exp.view_of(), 1, 4, .Attributes, .Exponential)?
     assert std.bytes.load_u32_le(out_exp.view_of(), 0) == std.f32.to_bits(1.0f32)
 }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_decode_into(src: [u8], count: u64, stride: u64, mode: Mode, filter: Filter, mut dst: [u8]) fails { Error } {
+    decode_buffer_into(src, count, stride, mode, filter, mut dst)?
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_filter_oct(mut dst: [u8], count: u64, stride: u64) fails { Error } {
+    decode_filter_oct(mut dst, count, stride)?
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_filter_quat(mut dst: [u8], count: u64, stride: u64) fails { Error } {
+    decode_filter_quat(mut dst, count, stride)?
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_filter_exp(mut dst: [u8], count: u64, stride: u64) fails { Error } {
+    decode_filter_exp(mut dst, count, stride)?
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_filter_color(mut dst: [u8], count: u64, stride: u64) fails { Error } {
+    decode_filter_color(mut dst, count, stride)?
+}
+
+test "SIMD vertex decode matches scalar reference across all modes and strides" {
+    // 1. All bits modes (0, 1, 2, 4, 8) including all-zero fast paths and all-sentinel worst cases.
+    let src_data: [u8; 32] = [
+        0x00u8, 0x00u8, 0xf3u8, 0xffu8, 0xd9u8, 0x64u8, 0x92u8, 0x49u8,
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+        0x99u8, 0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0xeeu8, 0xf0u8, 0x0fu8,
+        0x12u8, 0x34u8, 0x56u8, 0x78u8, 0x9au8, 0xbcu8, 0xdeu8, 0xf1u8,
+    ]
+    let out_s = std.bytes.Bytes.zeroed(16).into_vec()
+    let out_v = std.bytes.Bytes.zeroed(16).into_vec()
+    for bits in [0u8, 1u8, 2u8, 4u8, 8u8] {
+        let p_s = decode_bytes_group_scalar(src_data, 0, 32, bits, mut out_s.view_of_mut(), 0)?
+        let p_v = decode_bytes_group_simd(src_data, 0, 32, bits, mut out_v.view_of_mut(), 0)?
+        assert p_v == p_s
+        assert out_v.view_of() == out_s.view_of()
+        // All-zeros fast path
+        let zeros: [u8; 16] = [0u8; 16]
+        let pz_s = decode_bytes_group_scalar(zeros, 0, 16, bits, mut out_s.view_of_mut(), 0)?
+        let pz_v = decode_bytes_group_simd(zeros, 0, 16, bits, mut out_v.view_of_mut(), 0)?
+        assert pz_v == pz_s
+        assert out_v.view_of() == out_s.view_of()
+    }
+    // Truncated sentinel paths must fail identically
+    let all_sent: [u8; 8] = [0xffu8; 8]
+    for bits in [1u8, 2u8, 4u8] {
+        let ok_s = try { let _ = decode_bytes_group_scalar(all_sent, 0, 8, bits, mut out_s.view_of_mut(), 0)?; true } catch { Error { kind, .. } => { assert kind == .Truncated; false } }
+        let ok_v = try { let _ = decode_bytes_group_simd(all_sent, 0, 8, bits, mut out_v.view_of_mut(), 0)?; true } catch { Error { kind, .. } => { assert kind == .Truncated; false } }
+        assert !ok_s && !ok_v
+    }
+
+    // 2. ch0 & ch1 prefix sums across block counts covering tails (1, 7, 8, 9, 15, 16, 17, 33, 64) and strides (4, 8, 20)
+    let planes: [u8; 256] = [0u8; 256]
+    for i in 0..256u64 {
+        planes[i] = ((i * 73 + 19) & 0xff).to_u8()
+    }
+    let last_v: [u8; 24] = [0u8; 24]
+    for i in 0..24u64 {
+        last_v[i] = ((i * 41 + 7) & 0xff).to_u8()
+    }
+    for stride in [4u64, 8u64, 20u64] {
+        for bc in [1u64, 7u64, 8u64, 9u64, 15u64, 16u64, 17u64, 33u64, 64u64] {
+            let ps = ((bc + 15) / 16) * 16
+            let dst_s = std.bytes.Bytes.zeroed(bc * stride).into_vec()
+            let dst_v = std.bytes.Bytes.zeroed(bc * stride).into_vec()
+            decode_deltas_ch0_scalar(planes, ps, bc, stride, last_v, 0, mut dst_s.view_of_mut(), 0)
+            decode_deltas_ch0_simd(planes, ps, bc, stride, last_v, 0, mut dst_v.view_of_mut(), 0)
+            assert dst_v.view_of() == dst_s.view_of()
+
+            let d1_s = std.bytes.Bytes.zeroed(bc * stride).into_vec()
+            let d1_v = std.bytes.Bytes.zeroed(bc * stride).into_vec()
+            decode_deltas_ch1_scalar(planes, ps, bc, stride, last_v, 0, mut d1_s.view_of_mut(), 0)
+            decode_deltas_ch1_simd(planes, ps, bc, stride, last_v, 0, mut d1_v.view_of_mut(), 0)
+            assert d1_v.view_of() == d1_s.view_of()
+        }
+    }
+
+    // 3. Octahedral filter SIMD == scalar across stride 4 and 8 including negative hemisphere & tails
+    for stride in [4u64, 8u64] {
+        for cnt in [0u64, 1u64, 3u64, 4u64, 5u64, 17u64] {
+            let bs = std.bytes.Bytes.zeroed(cnt * stride).into_vec()
+            for i in 0..cnt {
+                let off = i * stride
+                let x = ((i * 29) % 240).to_i32() - 120
+                let y = ((i * 47) % 240).to_i32() - 120
+                if stride == 4 {
+                    bs[off] = (x & 0xff).to_u8()
+                    bs[off + 1] = (y & 0xff).to_u8()
+                    bs[off + 2] = 127u8
+                    bs[off + 3] = (i % 3).to_u8()
+                } else {
+                    let x16 = x * 250
+                    let y16 = y * 250
+                    bs[off] = (x16 & 0xff).to_u8()
+                    bs[off + 1] = ((x16 >> 8) & 0xff).to_u8()
+                    bs[off + 2] = (y16 & 0xff).to_u8()
+                    bs[off + 3] = ((y16 >> 8) & 0xff).to_u8()
+                    bs[off + 4] = 0xffu8
+                    bs[off + 5] = 0x7fu8
+                    bs[off + 6] = 0x01u8
+                    bs[off + 7] = 0x00u8
+                }
+            }
+            let bv = bs.clone()
+            decode_filter_oct_scalar(mut bs.view_of_mut(), cnt, stride)?
+            decode_filter_oct(mut bv.view_of_mut(), cnt, stride)?
+            assert bv.view_of() == bs.view_of()
+        }
+    }
+}
+
+test "zero-alloc @budget guarantees on decode_buffer_into and filters" {
+    let v1_enc: [u8; 61] = [161u8, 149u8, 2u8, 6u8, 102u8, 102u8, 102u8, 102u8, 102u8, 102u8, 102u8, 3u8, 0u8, 6u8, 6u8, 2u8, 4u8, 68u8, 68u8, 68u8, 68u8, 68u8, 68u8, 68u8, 3u8, 0u8, 4u8, 4u8, 5u8, 42u8, 170u8, 170u8, 170u8, 160u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 16u8, 0u8, 0u8, 0u8, 0u8]
+    let v_dst = std.bytes.Bytes.zeroed(72).into_vec()
+    let expected = build_expected_v18()
+    zero_alloc_decode_into(v1_enc, 18, 4, .Attributes, .None, mut v_dst.view_of_mut())?
+    assert v_dst.view_of() == expected.view_of()
+
+    let t1_enc: [u8; 28] = [225u8, 240u8, 16u8, 0u8, 16u8, 254u8, 255u8, 0u8, 255u8, 12u8, 2u8, 2u8, 0u8, 118u8, 135u8, 86u8, 103u8, 120u8, 169u8, 134u8, 101u8, 137u8, 104u8, 152u8, 1u8, 105u8, 0u8, 0u8]
+    let t_dst = std.bytes.Bytes.zeroed(36).into_vec()
+    zero_alloc_decode_into(t1_enc, 18, 2, .Triangles, .None, mut t_dst.view_of_mut())?
+
+    let s1_enc: [u8; 16] = [209u8, 0u8, 161u8, 31u8, 4u8, 5u8, 4u8, 5u8, 4u8, 5u8, 4u8, 5u8, 0u8, 0u8, 0u8, 0u8]
+    let s_dst = std.bytes.Bytes.zeroed(40).into_vec()
+    zero_alloc_decode_into(s1_enc, 10, 4, .Indices, .None, mut s_dst.view_of_mut())?
+
+    let oct = std.bytes.Bytes.from_vec([0u8, 0u8, 127u8, 1u8, 10u8, 20u8, 127u8, 2u8, 250u8, 15u8, 127u8, 3u8, 40u8, 220u8, 127u8, 4u8].to_vec())
+    zero_alloc_filter_oct(mut oct.slice_mut(0, 16), 4, 4)?
+    let quat = std.bytes.Bytes.from_vec([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xffu8, 0x7fu8].to_vec())
+    zero_alloc_filter_quat(mut quat.slice_mut(0, 8), 1, 8)?
+    let exp_b = std.bytes.Bytes.from_vec([1u8, 0u8, 0u8, 0u8].to_vec())
+    zero_alloc_filter_exp(mut exp_b.slice_mut(0, 4), 1, 4)?
+    let col = std.bytes.Bytes.from_vec([128u8, 0u8, 0u8, 255u8].to_vec())
+    zero_alloc_filter_color(mut col.slice_mut(0, 4), 1, 4)?
+}
+
+test "property: SIMD unzigzag and prefix sum match scalar reference" {
+    verify.property(seed: 20261228, trials: 200) { mut t =>
+        let planes: [u8; 256] = [0u8; 256]
+        for i in 0..64u64 {
+            planes[i] = t.draw<u8>()
+        }
+        let last_v: [u8; 4] = [t.draw<u8>(), t.draw<u8>(), t.draw<u8>(), t.draw<u8>()]
+        let bc = t.uint_span(1, 16)
+        let s_out = std.bytes.Bytes.zeroed(bc * 4).into_vec()
+        let v_out = std.bytes.Bytes.zeroed(bc * 4).into_vec()
+        decode_deltas_ch0_scalar(planes, 16, bc, 4, last_v, 0, mut s_out.view_of_mut(), 0)
+        decode_deltas_ch0_simd(planes, 16, bc, 4, last_v, 0, mut v_out.view_of_mut(), 0)
+        let ch0_ok = s_out.view_of() == v_out.view_of()
+        let s1_out = std.bytes.Bytes.zeroed(bc * 4).into_vec()
+        let v1_out = std.bytes.Bytes.zeroed(bc * 4).into_vec()
+        decode_deltas_ch1_scalar(planes, 16, bc, 4, last_v, 0, mut s1_out.view_of_mut(), 0)
+        decode_deltas_ch1_simd(planes, 16, bc, 4, last_v, 0, mut v1_out.view_of_mut(), 0)
+        ch0_ok && (s1_out.view_of() == v1_out.view_of())
+    }
+}
+
+test "property: vertex decoder handles arbitrary mutated bytes without crashing" {
+    verify.property(seed: 91337, trials: 200) { mut t =>
+        let raw = t.vec(48) { mut tt => tt.draw<u8>() }
+        if raw.len() == 0 {
+            raw.push(0xa1u8)
+        } else {
+            raw[0] = if t.pick(2) == 0 { 0xa0u8 } else { 0xa1u8 }
+        }
+        let count = t.uint_span(0, 20)
+        let _ok = try {
+            let _ = decode_vertex_buffer(raw.view_of(), count, 4)?
+            true
+        } catch {
+            Error { .. } => true,
+        }
+        _ok
+    }
+}

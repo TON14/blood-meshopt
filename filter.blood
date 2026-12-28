@@ -1,16 +1,18 @@
 namespace meshopt
 
+@inline
 priv fn read_i8(b: u8) -> i32 {
     if b >= 128u8 { b.to_i32() - 256 } else { b.to_i32() }
 }
 
+@inline
 priv fn read_i16_le(data: [u8], at: u64) -> i32 {
-    let u = data[at].to_u32() | (data[at + 1].to_u32() << 8)
-    if u >= 32768u32 { u.to_i32() - 65536 } else { u.to_i32() }
+    std.bytes.load_i16_le(data, at).to_i32()
 }
 
+@inline
 priv fn read_u16_le(data: [u8], at: u64) -> u32 {
-    data[at].to_u32() | (data[at + 1].to_u32() << 8)
+    std.bytes.load_u16_le(data, at).to_u32()
 }
 
 priv fn write_i16_le(mut data: [u8], at: u64, v: i32) {
@@ -53,15 +55,11 @@ priv fn check_filter_slice(data_len: u64, count: u64, stride: u64) fails { Error
     }
 }
 
-pub fn decode_filter_oct(mut data: [u8], count: u64, stride: u64) fails { Error } {
-    if stride != 4 && stride != 8 {
-        fail Error.new(.InvalidArgument, "OCTAHEDRAL filter requires byteStride 4 or 8", 0)
-    }
-    check_filter_slice(data.len(), count, stride)?
+priv fn decode_filter_oct_scalar_range(mut data: [u8], start: u64, count: u64, stride: u64) fails { Error } {
     let max_val: i32 = if stride == 4 { 127 } else { 32767 }
     let max_f = max_val.to_f32()
 
-    for i in 0..count {
+    for i in start..count {
         let off = i * stride
         let ix = if stride == 4 { read_i8(data[off]) } else { read_i16_le(data, off) }
         let iy = if stride == 4 { read_i8(data[off + 1]) } else { read_i16_le(data, off + 2) }
@@ -98,6 +96,22 @@ pub fn decode_filter_oct(mut data: [u8], count: u64, stride: u64) fails { Error 
             write_i16_le(mut data, off + 4, zf)
         }
     }
+}
+
+priv fn decode_filter_oct_scalar(mut data: [u8], count: u64, stride: u64) fails { Error } {
+    if stride != 4 && stride != 8 {
+        fail Error.new(.InvalidArgument, "OCTAHEDRAL filter requires byteStride 4 or 8", 0)
+    }
+    check_filter_slice(data.len(), count, stride)?
+    decode_filter_oct_scalar_range(mut data, 0, count, stride)?
+}
+
+pub fn decode_filter_oct(mut data: [u8], count: u64, stride: u64) fails { Error } {
+    if stride != 4 && stride != 8 {
+        fail Error.new(.InvalidArgument, "OCTAHEDRAL filter requires byteStride 4 or 8", 0)
+    }
+    check_filter_slice(data.len(), count, stride)?
+    decode_filter_oct_simd(mut data, count, stride)?
 }
 
 pub fn decode_filter_quat(mut data: [u8], count: u64, stride: u64) fails { Error } {
