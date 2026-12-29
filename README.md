@@ -3,6 +3,7 @@
 [![CI](https://github.com/TON14/blood-meshopt/actions/workflows/ci.yml/badge.svg)](https://github.com/TON14/blood-meshopt/actions/workflows/ci.yml)
 [![Conformance](https://github.com/TON14/blood-meshopt/actions/workflows/conformance.yml/badge.svg)](https://github.com/TON14/blood-meshopt/actions/workflows/conformance.yml)
 [![Benchmarks](https://github.com/TON14/blood-meshopt/actions/workflows/benchmarks.yml/badge.svg)](https://github.com/TON14/blood-meshopt/actions/workflows/benchmarks.yml)
+[![BloodPkg](https://bloodpkg.org/badge/ton14/blood-meshopt.svg)](https://bloodpkg.org/pkg/ton14/blood-meshopt/)
 
 Pure-Blood, zero-FFI, zero-`unsafe` **meshoptimizer** bitstream decoder and post-decompression filters (`namespace meshopt`, `caps: []`, `0` WASM imports), covering `KHR_meshopt_compression` and `EXT_meshopt_compression` (versions `0` and `1`).
 
